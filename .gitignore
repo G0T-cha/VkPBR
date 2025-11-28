@@ -1,0 +1,21 @@
+﻿# 忽略 Visual Studio 的临时文件夹
+.vs/
+.vscode/
+
+# 忽略编译输出目录
+x64/
+x86/
+Debug/
+Release/
+out/
+build/
+
+# 忽略 Visual Studio 产生的具体文件
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.pdb
+*.obj
+*.exe
+*.dll
