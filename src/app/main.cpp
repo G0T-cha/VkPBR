@@ -1,10 +1,12 @@
 #include "app/HelloTriangleApplication.hpp"
+#include "app/PBRApplication.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <cstdlib>
 
 int main() {
-    HelloTriangleApplication app;
+    //HelloTriangleApplication app;
+    PBRApplication app;
     try {
         app.run();
     }

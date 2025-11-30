@@ -25,9 +25,11 @@ struct Vertex {
     glm::vec3 pos;
     glm::vec3 color;
     glm::vec2 texCoord;
+    glm::vec3 normal;
+    glm::vec3 tangent;
 
     static VkVertexInputBindingDescription getBindingDescription();
-    static std::array<VkVertexInputAttributeDescription, 3> getAttributeDescriptions();
+    static std::array<VkVertexInputAttributeDescription, 5> getAttributeDescriptions();
     bool operator==(const Vertex& other) const;
 };
 
@@ -45,6 +47,9 @@ struct UniformBufferObject {
     alignas(16) glm::mat4 model;
     alignas(16) glm::mat4 view;
     alignas(16) glm::mat4 proj;
+    alignas(16) glm::vec3 camPos;   // 相机位置 (用于计算视线方向 V)
+    alignas(16) glm::vec3 lightPos; // 光源位置
+    alignas(16) glm::vec3 lightColor; // 光源颜色
 };
 
 // 队列家族索引

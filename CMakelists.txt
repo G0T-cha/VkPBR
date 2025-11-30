@@ -1,95 +1,189 @@
 # 设置所需的最低 CMake 版本
+
 cmake_minimum_required(VERSION 3.10)
 
+
+
 # 定义项目名称
+
 project(VulkanTest CXX)
 
+
+
 # 设定 C++ 标准
+
 set(CMAKE_CXX_STANDARD 17)
+
 set(CMAKE_CXX_STANDARD_REQUIRED True)
+
+
 
 # 1. 配置头文件路径 (Include Directories)
 
+
+
 # 添加项目的源代码根目录 (src)
+
 include_directories(src)
 
+
+
 # 添加外部库的路径
+
 include_directories(
+
     "D:/Environment/Microsoft Visual Studio/Libraries/glfw-3.4.bin.WIN64/include"
+
     "D:/Environment/Microsoft Visual Studio/Libraries/glm-1.0.2"
+
     "D:/Environment/Microsoft Visual Studio/Libraries/stb-master"
+
     "D:/Environment/Microsoft Visual Studio/Libraries/tinyobjloader-release"
+
 )
+
+
 
 # 2. 查找必要的库 (Dependencies)
 
+
+
 # 查找 Vulkan SDK
+
 find_package(Vulkan REQUIRED)
+
+
 
 # --- 手动查找 GLFW 库 ---
 
+
+
 # 设置 .lib 文件所在的文件夹路径
+
 set(GLFW_LIB_DIR "D:/Environment/Microsoft Visual Studio/Libraries/glfw-3.4.bin.WIN64/lib-vc2022")
 
+
+
 # 手动查找 glfw3.lib 文件，并将结果存入变量 GLFW_LIB
+
 find_library(GLFW_LIB 
+
     NAMES glfw3 glfw3_mt 
+
     PATHS ${GLFW_LIB_DIR} 
+
     NO_DEFAULT_PATH
+
     REQUIRED
+
 )
+
+
 
 message(STATUS "Found GLFW Library: ${GLFW_LIB}")
 
+
+
 # 3. 定义源文件列表
+
+
 
 file(GLOB_RECURSE SOURCE_FILES "src/*.cpp" "src/*.hpp")
 
+
+
 if(NOT SOURCE_FILES)
+
     message(FATAL_ERROR "No source files found in src/ folder!")
+
 endif()
+
+
 
 # 4. 构建可执行文件
 
+
+
 add_executable(${PROJECT_NAME} ${SOURCE_FILES})
+
+
 
 # 5. 链接依赖库 (关键修改)
 
+
+
 target_link_libraries(${PROJECT_NAME}
+
     Vulkan::Vulkan
+
     ${GLFW_LIB}
+
 )
+
+
 
 # 6. 自动化资源复制 (新增部分)
 
+
+
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+
     COMMAND ${CMAKE_COMMAND} -E copy_directory
+
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+
     "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
+
     COMMENT "Copying shaders to build directory..."
+
 )
 
+
+
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+
     COMMAND ${CMAKE_COMMAND} -E copy_directory
+
     "${CMAKE_CURRENT_SOURCE_DIR}/models"
+
     "$<TARGET_FILE_DIR:${PROJECT_NAME}>/models"
+
     COMMENT "Copying models to build directory..."
+
 )
+
+
 
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+
     COMMAND ${CMAKE_COMMAND} -E copy_directory
+
     "${CMAKE_CURRENT_SOURCE_DIR}/textures"
+
     "$<TARGET_FILE_DIR:${PROJECT_NAME}>/textures"
+
     COMMENT "Copying textures to build directory..."
+
 )
 
+
+
 # ----------------------------------------------------
+
 # 7. 设置 MSVC 属性
+
 # ----------------------------------------------------
+
+
 
 if(WIN32)
+
     # 设置工作目录，方便 Visual Studio 调试
+
     set_target_properties(${PROJECT_NAME} PROPERTIES
+
         VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+
     )
+
 endif()
