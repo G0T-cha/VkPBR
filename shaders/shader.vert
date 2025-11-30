@@ -15,6 +15,18 @@ layout(binding = 0) uniform UniformBufferObject {
     vec3 camPos;
     vec3 lightPos;
     vec3 lightColor;
+
+    float _pad;
+
+    float roughness;     // 即使不用，也要写上
+    float metallic;
+    float ao;
+
+    int useAlbedoMap;
+    int useNormalMap; 
+    int useMetallicMap; 
+    int useRoughnessMap; 
+    int useAoMap;
 } ubo;
 
 // 输出到片元着色器

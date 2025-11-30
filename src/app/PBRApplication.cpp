@@ -45,6 +45,7 @@ void PBRApplication::initVulkan() {
     // 纹理与模型
     textureObj = std::make_unique<Texture>(*this, TEXTURE_PATH);
     loadModel();
+    dummyTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
 
     createVertexBuffer();
     createIndexBuffer();   //索引缓冲区：复用顶点
@@ -57,6 +58,59 @@ void PBRApplication::initVulkan() {
 
     // 同步对象
     createSyncObjects();
+
+    initImGui();
+}
+
+void PBRApplication::drawImGui() {
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    ImGui::Begin("PBR Material Editor");
+
+    // 1. Albedo 开关
+    ImGui::Checkbox("Use Albedo Map", &useAlbedoMap);
+
+    // 2. Metallic (金属度)
+    ImGui::Separator();
+    ImGui::Checkbox("Use Metallic Map", &useMetallicMap);
+    // 如果不使用贴图，允许手动拖动值
+    if (!useMetallicMap) {
+        ImGui::SliderFloat("Metallic Val", &metallic, 0.0f, 1.0f);
+    }
+
+    // 3. Roughness (粗糙度)
+    ImGui::Separator();
+    ImGui::Checkbox("Use Roughness Map", &useRoughnessMap);
+    if (!useRoughnessMap) {
+        ImGui::SliderFloat("Roughness Val", &roughness, 0.05f, 1.0f);
+    }
+
+    // 4. Normal (法线)
+    ImGui::Separator();
+    ImGui::Checkbox("Use Normal Map", &useNormalMap);
+
+    // 5. AO (环境光遮蔽) - 【这里是你之前缺失的】
+    ImGui::Separator();
+    ImGui::Checkbox("Use AO Map", &useAoMap);
+    if (!useAoMap) {
+        ImGui::SliderFloat("AO Val", &ao, 0.0f, 1.0f);
+    }
+
+    // 6. Lighting (光照强度) - 【这里也是缺失的】
+    ImGui::Separator();
+    ImGui::Text("Lighting");
+    // 范围设大一点(0~1000)，因为 PBR 通常需要较高的光照强度
+    ImGui::SliderFloat("Intensity", &lightIntensity, 0.0f, 1000.0f);
+
+    ImGui::Separator();
+    ImGui::Text("Application average %.3f ms/frame (%.1f FPS)",
+        1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
+
+    ImGui::End();
+
+    ImGui::Render();
 }
 
 void PBRApplication::mainLoop() {
@@ -139,13 +193,28 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
 
     // 光源位置 (固定在世界空间)
     ubo.lightPos = glm::vec3(10.0f, 10.0f, 10.0f);
-    ubo.lightColor = glm::vec3(300.0f, 300.0f, 300.0f);
+    ubo.lightColor = glm::vec3(lightIntensity, lightIntensity, lightIntensity);
+
+    ubo.roughness = roughness;
+    ubo.metallic = metallic;
+    ubo.ao = ao;
+
+    ubo.useAlbedoMap = useAlbedoMap ? 1 : 0;
+    ubo.useNormalMap = useNormalMap ? 1 : 0;
+    ubo.useMetallicMap = useMetallicMap ? 1 : 0;
+    ubo.useRoughnessMap = useRoughnessMap ? 1 : 0;
+    ubo.useAoMap = useAoMap ? 1 : 0;
 
     memcpy(uniformBuffersMapped[currentImage], &ubo, sizeof(ubo));
 }
 
 void PBRApplication::cleanup() {
     cleanupSwapChain();
+
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    vkDestroyDescriptorPool(device, imguiPool, nullptr);
 
     vkDestroyPipeline(device, graphicsPipeline, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
@@ -157,6 +226,7 @@ void PBRApplication::cleanup() {
     }
     vkDestroyDescriptorPool(device, descriptorPool, nullptr);
     textureObj.reset();
+    dummyTexture.reset();
     vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
     vkDestroyBuffer(device, indexBuffer, nullptr);
     vkFreeMemory(device, indexBufferMemory, nullptr);
@@ -521,6 +591,11 @@ void PBRApplication::createDescriptorSets() {
         imageInfo.imageView = textureObj->getImageView();
         imageInfo.sampler = textureObj->getSampler();
 
+        VkDescriptorImageInfo dummyInfo{};
+        dummyInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        dummyInfo.imageView = dummyTexture->getImageView(); // 指向 dummy
+        dummyInfo.sampler = dummyTexture->getSampler();
+
         std::array<VkWriteDescriptorSet, 6> descriptorWrites{};
 
         // Binding 0: UBO
@@ -548,7 +623,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[2].dstArrayElement = 0;
         descriptorWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[2].descriptorCount = 1;
-        descriptorWrites[2].pImageInfo = &imageInfo;
+        descriptorWrites[2].pImageInfo = &dummyInfo;
 
         // Binding 3: Metallic (暂时重复)
         descriptorWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -557,7 +632,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[3].dstArrayElement = 0;
         descriptorWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[3].descriptorCount = 1;
-        descriptorWrites[3].pImageInfo = &imageInfo;
+        descriptorWrites[3].pImageInfo = &dummyInfo;
 
         // Binding 4: Roughness (暂时重复)
         descriptorWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -566,7 +641,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[4].dstArrayElement = 0;
         descriptorWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[4].descriptorCount = 1;
-        descriptorWrites[4].pImageInfo = &imageInfo;
+        descriptorWrites[4].pImageInfo = &dummyInfo;
 
         // Binding 5: AO (暂时重复)
         descriptorWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -575,7 +650,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[5].dstArrayElement = 0;
         descriptorWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[5].descriptorCount = 1;
-        descriptorWrites[5].pImageInfo = &imageInfo;
+        descriptorWrites[5].pImageInfo = &dummyInfo;
 
         vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
     }
@@ -736,6 +811,7 @@ void PBRApplication::createUniformBuffers() {
 }*/
 
 void PBRApplication::drawFrame() {
+    drawImGui();
     // 等待上一轮结束
     vkWaitForFences(device, 1, &inFlightFences[currentFrame], VK_TRUE, UINT64_MAX);
     // 获取画布 
@@ -822,6 +898,9 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
     vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
     vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
+    
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
+
     vkCmdEndRenderPass(commandBuffer);
     if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) throw std::runtime_error("failed to record command buffer!");
 }
@@ -933,4 +1012,63 @@ VkShaderModule PBRApplication::createShaderModule(const std::vector<char>& code)
     VkShaderModule shaderModule;
     if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) throw std::runtime_error("failed to create shader module!");
     return shaderModule;
+}
+
+void PBRApplication::initImGui() {
+    // 1. 创建 ImGui 专用描述符池 (保持不变)
+    VkDescriptorPoolSize pool_sizes[] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLER, 1000 },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1000 },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1000 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1000 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1000 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1000 },
+        { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1000 }
+    };
+
+    VkDescriptorPoolCreateInfo pool_info = {};
+    pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pool_info.maxSets = 1000;
+    pool_info.poolSizeCount = std::size(pool_sizes);
+    pool_info.pPoolSizes = pool_sizes;
+
+    if (vkCreateDescriptorPool(device, &pool_info, nullptr, &imguiPool) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create imgui descriptor pool!");
+    }
+
+    // 2. 初始化 ImGui 上下文 (保持不变)
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO(); (void)io;
+    ImGui::StyleColorsDark();
+
+    // 3. 初始化 GLFW 后端 (保持不变)
+    ImGui_ImplGlfw_InitForVulkan(window, true);
+
+    // 4. 初始化 Vulkan 后端 (【关键修改】)
+    ImGui_ImplVulkan_InitInfo init_info = {};
+    init_info.Instance = instance;
+    init_info.PhysicalDevice = physicalDevice;
+    init_info.Device = device;
+    init_info.QueueFamily = 0;
+    init_info.Queue = graphicsQueue;
+    init_info.PipelineCache = VK_NULL_HANDLE;
+    init_info.DescriptorPool = imguiPool;
+    init_info.MinImageCount = MAX_FRAMES_IN_FLIGHT;
+    init_info.ImageCount = MAX_FRAMES_IN_FLIGHT;
+
+    // 【修改点 1】: 将渲染配置放入 PipelineInfoMain 中
+    init_info.PipelineInfoMain.RenderPass = renderPass;
+    init_info.PipelineInfoMain.Subpass = 0;
+    init_info.PipelineInfoMain.MSAASamples = msaaSamples; // 这里设置你的 MSAA 采样数
+
+    // 【修改点 2】: 你的版本应该只需要传递 init_info 即可
+    // 如果这个函数报错说参数太多，请去掉第二个参数。
+    // 如果报错说参数太少，请恢复 RenderPass 为第二个参数 (但这种情况概率很低，因为RenderPass已经在struct里了)
+    ImGui_ImplVulkan_Init(&init_info);
 }

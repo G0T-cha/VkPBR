@@ -5,12 +5,27 @@
 #include "app/Camera.hpp"
 #include <memory>
 
+#include "imgui/imgui.h"
+#include "imgui/imgui_impl_glfw.h"
+#include "imgui/imgui_impl_vulkan.h"
+
 class PBRApplication : public VulkanBase {
 public:
     void run();
     Camera camera{ glm::vec3(0.0f, 2.0f, 3.0f), glm::vec3(0.0f, 1.0f, 0.0f), -90.0f, -30.0f };
     float deltaTime = 0.0f;
     float lastFrameTime = 0.0f;
+
+    float roughness = 0.5f;
+    float metallic = 0.1f;
+    float ao = 1.0f;
+    float lightIntensity = 300.0f;
+
+    bool useAlbedoMap = false;
+    bool useNormalMap = false;
+    bool useMetallicMap = false;
+    bool useRoughnessMap = false;
+    bool useAoMap = false;
 
 private:
     void initVulkan();
@@ -78,6 +93,8 @@ private:
     VkSampler textureSampler;
 
     std::unique_ptr<Texture> textureObj;
+
+    std::unique_ptr<Texture> dummyTexture;
 
     // Data
     std::vector<Vertex> vertices;

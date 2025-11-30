@@ -16,8 +16,8 @@
 #include <array>
 #include <fstream>
 
-const uint32_t WIDTH = 800;
-const uint32_t HEIGHT = 600;
+const uint32_t WIDTH = 1600;
+const uint32_t HEIGHT = 1200;
 const int MAX_FRAMES_IN_FLIGHT = 2;
 
 // 顶点结构体定义
@@ -50,6 +50,17 @@ struct UniformBufferObject {
     alignas(16) glm::vec3 camPos;   // 相机位置 (用于计算视线方向 V)
     alignas(16) glm::vec3 lightPos; // 光源位置
     alignas(16) glm::vec3 lightColor; // 光源颜色
+    float _pad;
+
+    alignas(4) float roughness;
+    alignas(4) float metallic;
+    alignas(4) float ao;
+
+    alignas(4) int useAlbedoMap;
+    alignas(4) int useNormalMap;
+    alignas(4) int useMetallicMap;
+    alignas(4) int useRoughnessMap;
+    alignas(4) int useAoMap;
 };
 
 // 队列家族索引

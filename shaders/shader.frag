@@ -14,6 +14,17 @@ layout(binding = 0) uniform UniformBufferObject {
     vec3 camPos;
     vec3 lightPos;
     vec3 lightColor;
+    float _pad;
+
+    float roughness;
+    float metallic;
+    float ao;
+
+    int useAlbedoMap;
+    int useNormalMap; 
+    int useMetallicMap; 
+    int useRoughnessMap; 
+    int useAoMap;
 } ubo;
 
 // --- PBR 材质贴图 (Binding 1~5) ---
@@ -70,25 +81,34 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
 }
 
 void main() {
-    // 1. 采样纹理
-    vec3 albedo = texture(albedoMap, inTexCoord).rgb;
-    // 如果没有金属/粗糙度贴图，可以暂时用默认值代替 (比如 vec3(0.1) 和 vec3(0.5))
-    // 为了防止崩溃，这里假设还没绑定 Texture 3,4,5，先用默认值测试
-    // float metallic = texture(metallicMap, inTexCoord).r;
-    // float roughness = texture(roughnessMap, inTexCoord).r;
-    // float ao = texture(aoMap, inTexCoord).r;
-    float metallic = 0.1;
-    float roughness = 0.5;
-    float ao = 1.0;
+    // 1. Albedo (基础颜色)
+    vec4 albedoSample = texture(albedoMap, inTexCoord);
+    // 如果开关打开，用贴图；否则用白色(或其他默认色)
+    vec3 albedo = (ubo.useAlbedoMap == 1) ? pow(albedoSample.rgb, vec3(2.2)) : vec3(1.0); 
 
-    // 2. 处理法线贴图
-    // 从 [0, 1] 映射到 [-1, 1]
-    //vec3 normalSample = texture(normalMap, inTexCoord).rgb;
-    //normalSample = normalSample * 2.0 - 1.0;   
-    // 使用 TBN 矩阵转换到世界空间
-    // vec3 N = normalize(inTBN * normalSample);
+    // 2. Metallic (金属度)
+    // 如果开关打开，采样 binding=3；否则用 ubo.metallic
+    float metallicSample = texture(metallicMap, inTexCoord).r;
+    float metallic = (ubo.useMetallicMap == 1) ? metallicSample : ubo.metallic;
 
-    vec3 N = normalize(inTBN[2]);
+    // 3. Roughness (粗糙度)
+    // 如果开关打开，采样 binding=4；否则用 ubo.roughness
+    float roughnessSample = texture(roughnessMap, inTexCoord).r;
+    float roughness = (ubo.useRoughnessMap == 1) ? roughnessSample : ubo.roughness;
+
+    // 4. AO (环境光遮蔽)
+    float aoSample = texture(aoMap, inTexCoord).r;
+    float ao = (ubo.useAoMap == 1) ? aoSample : ubo.ao;
+
+    // 5. 法线处理
+    vec3 N;
+    if (ubo.useNormalMap == 1) {
+        vec3 normalSample = texture(normalMap, inTexCoord).rgb;
+        normalSample = normalSample * 2.0 - 1.0;   
+        N = normalize(inTBN * normalSample);
+    } else {
+        N = normalize(inTBN[2]); // 使用几何法线 (TBN的第三列是N)
+    }
     
     // 视线方向 V
     vec3 V = normalize(ubo.camPos - inWorldPos);
