@@ -3,6 +3,9 @@
 #include "vulkan/SwapChain.hpp"
 #include "vulkan/Texture.hpp"
 #include "app/Camera.hpp"
+#include <vector>
+#include <string>
+#include <filesystem>
 #include <memory>
 
 #include "imgui/imgui.h"
@@ -21,12 +24,13 @@ public:
     float ao = 1.0f;
     float lightIntensity = 300.0f;
 
-    bool useAlbedoMap = false;
+    bool useAlbedoMap = true;
     bool useNormalMap = false;
     bool useMetallicMap = false;
     bool useRoughnessMap = false;
     bool useAoMap = false;
 
+    char texturePathBuffer[256] = "textures/viking_room.png";
 private:
     void initVulkan();
     void mainLoop();
@@ -92,9 +96,15 @@ private:
     VkImageView textureImageView;
     VkSampler textureSampler;
 
-    std::unique_ptr<Texture> textureObj;
+    std::unique_ptr<Texture> albedoTexture;
+    std::unique_ptr<Texture> normalTexture;
+    std::unique_ptr<Texture> metallicTexture;
+    std::unique_ptr<Texture> roughnessTexture;
+    std::unique_ptr<Texture> aoTexture;
 
     std::unique_ptr<Texture> dummyTexture;
+
+    void loadTexture(const std::string& path, std::unique_ptr<Texture>& targetPtr, int binding);
 
     // Data
     std::vector<Vertex> vertices;
@@ -121,4 +131,8 @@ private:
     VkDescriptorPool imguiPool;
     void initImGui();
     void drawImGui();
+
+    std::vector<std::string> textureFileList;
+    int selectedTextureIndex = -1;
+    void scanTexturesDirectory();
 };

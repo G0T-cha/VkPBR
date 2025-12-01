@@ -43,9 +43,10 @@ void PBRApplication::initVulkan() {
     swapChainObj->createFramebuffers(renderPass, colorImageView, depthImageView, msaaSamples);
 
     // 纹理与模型
-    textureObj = std::make_unique<Texture>(*this, TEXTURE_PATH);
+    // textureObj = std::make_unique<Texture>(*this, TEXTURE_PATH);
     loadModel();
     dummyTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
+    albedoTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
 
     createVertexBuffer();
     createIndexBuffer();   //索引缓冲区：复用顶点
@@ -59,6 +60,8 @@ void PBRApplication::initVulkan() {
     // 同步对象
     createSyncObjects();
 
+    scanTexturesDirectory();
+
     initImGui();
 }
 
@@ -69,12 +72,57 @@ void PBRApplication::drawImGui() {
 
     ImGui::Begin("PBR Material Editor");
 
+    ImGui::Text("Texture Loader");
+    // 添加一个刷新按钮，方便你在程序运行时把新图片扔进文件夹后能刷出来
+    if (ImGui::Button("Refresh List")) {
+        scanTexturesDirectory();
+    }
+    ImGui::SameLine();
+
+    // 下拉框逻辑
+    const char* previewValue = (selectedTextureIndex >= 0 && selectedTextureIndex < textureFileList.size())
+        ? textureFileList[selectedTextureIndex].c_str()
+        : "Select a texture...";
+
+    if (ImGui::BeginCombo("File", previewValue)) {
+        for (int i = 0; i < textureFileList.size(); i++) {
+            const bool isSelected = (selectedTextureIndex == i);
+            if (ImGui::Selectable(textureFileList[i].c_str(), isSelected)) {
+                selectedTextureIndex = i;
+
+                // 【关键】选中后，自动填入 texturePathBuffer
+                // 这样下面的 Load 按钮逻辑都不用改，直接读取 buffer 即可
+                memset(texturePathBuffer, 0, sizeof(texturePathBuffer));
+                strncpy(texturePathBuffer, textureFileList[i].c_str(), sizeof(texturePathBuffer) - 1);
+            }
+
+            // 设置初始焦点
+            if (isSelected)
+                ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    // 显示当前选中的路径 (只读，方便确认)
+    ImGui::TextDisabled("Selected: %s", texturePathBuffer);
+
     // 1. Albedo 开关
+    ImGui::Separator();
     ImGui::Checkbox("Use Albedo Map", &useAlbedoMap);
+    ImGui::SameLine(); // 让按钮显示在复选框旁边
+    if (ImGui::Button("Load##Albedo")) { // ##后面是ID，防止按钮名字重复冲突
+        loadTexture(texturePathBuffer, albedoTexture, 1);
+        useAlbedoMap = true; // 加载后自动勾选
+    }
 
     // 2. Metallic (金属度)
     ImGui::Separator();
     ImGui::Checkbox("Use Metallic Map", &useMetallicMap);
+    ImGui::SameLine();
+    if (ImGui::Button("Load##Metallic")) {
+        loadTexture(texturePathBuffer, metallicTexture, 3); // Binding 3
+        useMetallicMap = true;
+    }
     // 如果不使用贴图，允许手动拖动值
     if (!useMetallicMap) {
         ImGui::SliderFloat("Metallic Val", &metallic, 0.0f, 1.0f);
@@ -83,6 +131,11 @@ void PBRApplication::drawImGui() {
     // 3. Roughness (粗糙度)
     ImGui::Separator();
     ImGui::Checkbox("Use Roughness Map", &useRoughnessMap);
+    ImGui::SameLine();
+    if (ImGui::Button("Load##Roughness")) {
+        loadTexture(texturePathBuffer, roughnessTexture, 4); // Binding 4
+        useRoughnessMap = true;
+    }
     if (!useRoughnessMap) {
         ImGui::SliderFloat("Roughness Val", &roughness, 0.05f, 1.0f);
     }
@@ -90,10 +143,20 @@ void PBRApplication::drawImGui() {
     // 4. Normal (法线)
     ImGui::Separator();
     ImGui::Checkbox("Use Normal Map", &useNormalMap);
+    ImGui::SameLine();
+    if (ImGui::Button("Load##Normal")) {
+        loadTexture(texturePathBuffer, normalTexture, 2); // Binding 2
+        useNormalMap = true;
+    }
 
     // 5. AO (环境光遮蔽) - 【这里是你之前缺失的】
     ImGui::Separator();
     ImGui::Checkbox("Use AO Map", &useAoMap);
+    ImGui::SameLine();
+    if (ImGui::Button("Load##AO")) {
+        loadTexture(texturePathBuffer, aoTexture, 5); // Binding 5
+        useAoMap = true;
+    }
     if (!useAoMap) {
         ImGui::SliderFloat("AO Val", &ao, 0.0f, 1.0f);
     }
@@ -225,8 +288,14 @@ void PBRApplication::cleanup() {
         vkFreeMemory(device, uniformBuffersMemory[i], nullptr);
     }
     vkDestroyDescriptorPool(device, descriptorPool, nullptr);
-    textureObj.reset();
+
     dummyTexture.reset();
+    albedoTexture.reset();
+    normalTexture.reset();
+    metallicTexture.reset();
+    roughnessTexture.reset();
+    aoTexture.reset();
+
     vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
     vkDestroyBuffer(device, indexBuffer, nullptr);
     vkFreeMemory(device, indexBufferMemory, nullptr);
@@ -585,16 +654,22 @@ void PBRApplication::createDescriptorSets() {
         bufferInfo.offset = 0;
         bufferInfo.range = sizeof(UniformBufferObject);
 
-        // 获取纹理资源 (目前我们只有一个 textureObj，先重复绑定它作为测试)
-        VkDescriptorImageInfo imageInfo{};
-        imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        imageInfo.imageView = textureObj->getImageView();
-        imageInfo.sampler = textureObj->getSampler();
+        // 获取纹理资源
+        auto getImageInfo = [&](std::unique_ptr<Texture>& texturePtr) {
+            VkDescriptorImageInfo info{};
+            info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            // 核心逻辑：指针有效就用指针，无效就用 dummy
+            Texture* t = (texturePtr != nullptr) ? texturePtr.get() : dummyTexture.get();
+            info.imageView = t->getImageView();
+            info.sampler = t->getSampler();
+            return info;
+        };
 
-        VkDescriptorImageInfo dummyInfo{};
-        dummyInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        dummyInfo.imageView = dummyTexture->getImageView(); // 指向 dummy
-        dummyInfo.sampler = dummyTexture->getSampler();
+        VkDescriptorImageInfo albedoInfo = getImageInfo(albedoTexture);
+        VkDescriptorImageInfo normalInfo = getImageInfo(normalTexture);
+        VkDescriptorImageInfo metallicInfo = getImageInfo(metallicTexture);
+        VkDescriptorImageInfo roughnessInfo = getImageInfo(roughnessTexture);
+        VkDescriptorImageInfo aoInfo = getImageInfo(aoTexture);
 
         std::array<VkWriteDescriptorSet, 6> descriptorWrites{};
 
@@ -614,7 +689,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[1].dstArrayElement = 0;
         descriptorWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[1].descriptorCount = 1;
-        descriptorWrites[1].pImageInfo = &imageInfo; // 这里绑定 Albedo 贴图
+        descriptorWrites[1].pImageInfo = &albedoInfo; // 这里绑定 Albedo 贴图
 
         // Binding 2: Normal (暂时重复绑定 textureObj)
         descriptorWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -623,7 +698,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[2].dstArrayElement = 0;
         descriptorWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[2].descriptorCount = 1;
-        descriptorWrites[2].pImageInfo = &dummyInfo;
+        descriptorWrites[2].pImageInfo = &normalInfo;
 
         // Binding 3: Metallic (暂时重复)
         descriptorWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -632,7 +707,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[3].dstArrayElement = 0;
         descriptorWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[3].descriptorCount = 1;
-        descriptorWrites[3].pImageInfo = &dummyInfo;
+        descriptorWrites[3].pImageInfo = &metallicInfo;
 
         // Binding 4: Roughness (暂时重复)
         descriptorWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -641,7 +716,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[4].dstArrayElement = 0;
         descriptorWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[4].descriptorCount = 1;
-        descriptorWrites[4].pImageInfo = &dummyInfo;
+        descriptorWrites[4].pImageInfo = &roughnessInfo;
 
         // Binding 5: AO (暂时重复)
         descriptorWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -650,9 +725,52 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[5].dstArrayElement = 0;
         descriptorWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[5].descriptorCount = 1;
-        descriptorWrites[5].pImageInfo = &dummyInfo;
+        descriptorWrites[5].pImageInfo = &aoInfo;
 
         vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
+    }
+}
+
+void PBRApplication::loadTexture(const std::string& path, std::unique_ptr<Texture>& targetPtr, int binding) {
+    // 1. 安全检查
+    vkDeviceWaitIdle(device);
+
+    std::cout << "Loading texture: " << path << " ..." << std::endl;
+
+    // 2. 尝试加载新纹理
+    try {
+        // 创建临时指针，加载成功后再替换成员变量，防止加载失败导致程序挂掉
+        auto newTexture = std::make_unique<Texture>(*this, path);
+
+        // 3. 替换旧纹理 (旧的 unique_ptr 会自动析构并释放显存)
+        targetPtr = std::move(newTexture);
+
+        // 4. 更新 Descriptor Sets
+        // 我们需要更新所有 flight frame 的 descriptor set
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            VkDescriptorImageInfo imageInfo{};
+            imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            imageInfo.imageView = targetPtr->getImageView();
+            imageInfo.sampler = targetPtr->getSampler();
+
+            VkWriteDescriptorSet descriptorWrite{};
+            descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            descriptorWrite.dstSet = descriptorSets[i];
+            descriptorWrite.dstBinding = binding; // 指定更新哪一个 Binding
+            descriptorWrite.dstArrayElement = 0;
+            descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            descriptorWrite.descriptorCount = 1;
+            descriptorWrite.pImageInfo = &imageInfo;
+
+            vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+        }
+
+        std::cout << "Success! Texture bound to binding " << binding << std::endl;
+
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Failed to load texture: " << e.what() << std::endl;
+        // 加载失败，保持原来的纹理不变
     }
 }
 
@@ -1071,4 +1189,24 @@ void PBRApplication::initImGui() {
     // 如果这个函数报错说参数太多，请去掉第二个参数。
     // 如果报错说参数太少，请恢复 RenderPass 为第二个参数 (但这种情况概率很低，因为RenderPass已经在struct里了)
     ImGui_ImplVulkan_Init(&init_info);
+}
+
+void PBRApplication::scanTexturesDirectory() {
+    textureFileList.clear();
+    std::string path = "textures"; // 你的纹理文件夹名字
+
+    // 检查文件夹是否存在
+    if (std::filesystem::exists(path) && std::filesystem::is_directory(path)) {
+        for (const auto& entry : std::filesystem::directory_iterator(path)) {
+            // 只添加图片文件
+            std::string ext = entry.path().extension().string();
+            // 转小写比较（简单处理）
+            if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".hdr") {
+                // 保存相对路径，例如 "textures/viking_room.png"
+                // entry.path().string() 在 Windows 上可能是反斜杠，Vulkan/STB 通常都能识别
+                // 为了保险，你也可以手动替换为正斜杠，不过通常没必要
+                textureFileList.push_back(entry.path().string());
+            }
+        }
+    }
 }
