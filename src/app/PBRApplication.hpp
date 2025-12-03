@@ -22,13 +22,25 @@ public:
     float roughness = 0.5f;
     float metallic = 0.1f;
     float ao = 1.0f;
+
     float lightIntensity = 300.0f;
+    glm::vec3 pointLightColors[4] = {
+        {1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+        {1.0f, 1.0f, 1.0f}
+    };
+    glm::vec4 pointLightPositions[4]{};
+    bool pointLightOn[4] = { false, false, false, true };
 
     bool useAlbedoMap = true;
     bool useNormalMap = false;
     bool useMetallicMap = false;
     bool useRoughnessMap = false;
     bool useAoMap = false;
+    bool autoRotate = true; 
+    bool showSkybox = false;
+    bool useIBLLighting = true;
 
     char texturePathBuffer[256] = "textures/viking_room.png";
 private:
@@ -62,11 +74,9 @@ private:
     void createDescriptorSets();
     void createCommandBuffers();
     void createSyncObjects();
-    void createTextureImage();
-    void createTextureImageView();
-    void createTextureSampler();
     void updateUniformBuffer(uint32_t currentImage);
     void recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex);
+    
 
     // Resource helpers
     VkShaderModule createShaderModule(const std::vector<char>& code);
@@ -104,6 +114,8 @@ private:
 
     std::unique_ptr<Texture> dummyTexture;
 
+    std::unique_ptr<Texture> hdrTexture;
+
     void loadTexture(const std::string& path, std::unique_ptr<Texture>& targetPtr, int binding);
 
     // Data
@@ -135,4 +147,55 @@ private:
     std::vector<std::string> textureFileList;
     int selectedTextureIndex = -1;
     void scanTexturesDirectory();
+
+    // 立方体资源
+    std::vector<Vertex> cubeVertices;
+    std::vector<uint32_t> cubeIndices;
+
+    VkBuffer cubeVertexBuffer;
+    VkDeviceMemory cubeVertexBufferMemory;
+    VkBuffer cubeIndexBuffer;
+    VkDeviceMemory cubeIndexBufferMemory;
+
+    void createCube();
+
+    VkImage envCubemapImage;
+    VkDeviceMemory envCubemapImageMemory;
+    VkImageView envCubemapImageView;
+    VkSampler envCubemapSampler;
+
+    VkImage irradianceCubeImage;
+    VkDeviceMemory irradianceCubeImageMemory;
+    VkImageView irradianceCubeImageView;
+    VkSampler irradianceCubeSampler;
+
+    void generateIrradianceCube();
+
+    VkImage prefilterCubeImage;
+    VkDeviceMemory prefilterCubeImageMemory;
+    VkImageView prefilterCubeImageView;
+    VkSampler prefilterCubeSampler;
+
+    void generatePrefilteredCube();
+
+    VkImage brdfLUTImage;
+    VkDeviceMemory brdfLUTImageMemory;
+    VkImageView brdfLUTImageView;
+    VkSampler brdfLUTSampler;
+
+    void generateBRDFLUT();
+
+    void convertHDRToCubemap();
+
+    VkPipeline skyboxPipeline;
+    VkPipelineLayout skyboxPipelineLayout;
+    VkDescriptorSetLayout skyboxDescriptorSetLayout;
+    // 只需要一个，因为它不依赖每帧变化的 UBO
+    VkDescriptorSet skyboxDescriptorSet;
+
+    void createSkyboxPipeline();
+    void createSkyboxDescriptorSet();
+
+    void setupIBL(const std::string& hdrPath);
+    void cleanupIBLResources();
 };

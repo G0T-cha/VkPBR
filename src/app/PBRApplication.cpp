@@ -8,6 +8,14 @@
 const std::string MODEL_PATH = "models/viking_room.obj";
 const std::string TEXTURE_PATH = "textures/viking_room.png";
 
+#define VK_CHECK(x) \
+    do { \
+        VkResult err = x; \
+        if (err) { \
+            throw std::runtime_error("Vulkan Error: " + std::to_string(err)); \
+        } \
+    } while (0)
+
 // 窗口初始化-Vulkan初始化-渲染循环-资源销毁
 void PBRApplication::run() {
     initWindow();
@@ -45,24 +53,109 @@ void PBRApplication::initVulkan() {
     // 纹理与模型
     // textureObj = std::make_unique<Texture>(*this, TEXTURE_PATH);
     loadModel();
+    scanTexturesDirectory();
     dummyTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
     albedoTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
 
     createVertexBuffer();
     createIndexBuffer();   //索引缓冲区：复用顶点
+    createCube();
 
+    /*hdrTexture = std::make_unique<Texture>(*this, "textures/environment.hdr");
+    convertHDRToCubemap();
+    generateIrradianceCube();
+    generatePrefilteredCube();
+    generateBRDFLUT();
+    createSkyboxPipeline();*/
+    
     // 统一缓冲区（Uniform Buffers）、描述符池与描述符集
     createUniformBuffers();
     createDescriptorPool();
-    createDescriptorSets();
-    createCommandBuffers();
 
+    createSkyboxPipeline();
+    setupIBL("textures/environment.hdr");
+
+    //createDescriptorSets();
+    //createSkyboxDescriptorSet();
+    createCommandBuffers();
     // 同步对象
     createSyncObjects();
 
-    scanTexturesDirectory();
-
     initImGui();
+}
+
+void PBRApplication::createCube() {
+    // 标准单位立方体顶点 (位置 + 伪造的其他属性)
+    // 8 个顶点不够，为了纹理贴图通常需要 24 个顶点，
+    // 但对于 Cubemap 投影，我们只需要几何体形状，8 个顶点配合索引其实就够了。
+    // 这里为了简单稳健，我们直接硬编码一个 36 个顶点的立方体 (三角形列表)，不使用索引(或者简单索引)。
+    // 为了配合你现有的 createIndexBuffer，我们还是用“顶点+索引”的方式。
+
+    // 简单的 8 顶点立方体
+    cubeVertices = {
+        // Pos
+        {{-1.0f, -1.0f,  1.0f}, {}, {}, {}, {}}, // 0
+        {{ 1.0f, -1.0f,  1.0f}, {}, {}, {}, {}}, // 1
+        {{ 1.0f,  1.0f,  1.0f}, {}, {}, {}, {}}, // 2
+        {{-1.0f,  1.0f,  1.0f}, {}, {}, {}, {}}, // 3
+        {{-1.0f, -1.0f, -1.0f}, {}, {}, {}, {}}, // 4
+        {{ 1.0f, -1.0f, -1.0f}, {}, {}, {}, {}}, // 5
+        {{ 1.0f,  1.0f, -1.0f}, {}, {}, {}, {}}, // 6
+        {{-1.0f,  1.0f, -1.0f}, {}, {}, {}, {}}  // 7
+    };
+
+    // 绘制 12 个三角形的索引
+    cubeIndices = {
+        // Front
+        0, 1, 2, 2, 3, 0,
+        // Back
+        5, 4, 7, 7, 6, 5,
+        // Left
+        4, 0, 3, 3, 7, 4,
+        // Right
+        1, 5, 6, 6, 2, 1,
+        // Top
+        3, 2, 6, 6, 7, 3,
+        // Bottom
+        4, 5, 1, 1, 0, 4
+    };
+
+    // 复用现有的 helper 函数创建 Buffer
+    VkDeviceSize vertexSize = sizeof(Vertex) * cubeVertices.size();
+    VkDeviceSize indexSize = sizeof(uint32_t) * cubeIndices.size();
+
+    // 1. Vertex Buffer
+    VkBuffer stagingBuffer;
+    VkDeviceMemory stagingBufferMemory;
+    createBuffer(vertexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        stagingBuffer, stagingBufferMemory);
+
+    void* data;
+    vkMapMemory(device, stagingBufferMemory, 0, vertexSize, 0, &data);
+    memcpy(data, cubeVertices.data(), (size_t)vertexSize);
+    vkUnmapMemory(device, stagingBufferMemory);
+
+    createBuffer(vertexSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, cubeVertexBuffer, cubeVertexBufferMemory);
+    copyBuffer(stagingBuffer, cubeVertexBuffer, vertexSize);
+    vkDestroyBuffer(device, stagingBuffer, nullptr);
+    vkFreeMemory(device, stagingBufferMemory, nullptr);
+
+    // 2. Index Buffer
+    createBuffer(indexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        stagingBuffer, stagingBufferMemory);
+
+    vkMapMemory(device, stagingBufferMemory, 0, indexSize, 0, &data);
+    memcpy(data, cubeIndices.data(), (size_t)indexSize);
+    vkUnmapMemory(device, stagingBufferMemory);
+
+    createBuffer(indexSize, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, cubeIndexBuffer, cubeIndexBufferMemory);
+    copyBuffer(stagingBuffer, cubeIndexBuffer, indexSize);
+    vkDestroyBuffer(device, stagingBuffer, nullptr);
+    vkFreeMemory(device, stagingBufferMemory, nullptr);
 }
 
 void PBRApplication::drawImGui() {
@@ -161,11 +254,54 @@ void PBRApplication::drawImGui() {
         ImGui::SliderFloat("AO Val", &ao, 0.0f, 1.0f);
     }
 
-    // 6. Lighting (光照强度) - 【这里也是缺失的】
+    // IBL 环境光控制
     ImGui::Separator();
-    ImGui::Text("Lighting");
-    // 范围设大一点(0~1000)，因为 PBR 通常需要较高的光照强度
-    ImGui::SliderFloat("Intensity", &lightIntensity, 0.0f, 1000.0f);
+    ImGui::Text("IBL Environment");
+
+    // 场景背景开关 (Show Skybox)
+    ImGui::Checkbox("Show Skybox (Background)", &showSkybox);
+
+    // 物体照明开关 (Use IBL Lighting)
+    ImGui::SameLine();
+    ImGui::Checkbox("Use IBL Lighting (Effect)", &useIBLLighting);
+
+    // Lighting (光照强度)
+    ImGui::Separator();
+    ImGui::Text("Lighting System");
+
+    // 全局强度
+    ImGui::SliderFloat("Global Intensity", &lightIntensity, 0.0f, 1000.0f);
+    // 自动旋转开关
+    ImGui::Checkbox("Auto Rotate Lights", &autoRotate);
+    if (ImGui::TreeNode("Light Manager")) {
+        for (int i = 0; i < 4; i++) {
+            ImGui::PushID(i);
+
+            // 显示标题
+            ImGui::Text("Light %d", i);
+            ImGui::SameLine();
+
+            // 【新增】开关复选框 (直接放在标题旁边更紧凑)
+            // 名字前加 ##i 是为了让 label 隐藏但 ID 唯一，或者直接叫 "On/Off"
+            ImGui::Checkbox("On/Off", &pointLightOn[i]);
+
+            // 颜色选择器
+            ImGui::ColorEdit3("Color", &pointLightColors[i].x);
+
+            // 位置控制 (保持不变)
+            if (!autoRotate) {
+                ImGui::DragFloat3("Position", &pointLightPositions[i].x, 0.1f);
+            }
+            else {
+                float pos[3] = { pointLightPositions[i].x, pointLightPositions[i].y, pointLightPositions[i].z };
+                ImGui::Text("Pos: (%.2f, %.2f, %.2f)", pos[0], pos[1], pos[2]);
+            }
+
+            ImGui::Separator();
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
 
     ImGui::Separator();
     ImGui::Text("Application average %.3f ms/frame (%.1f FPS)",
@@ -254,9 +390,34 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
     // 相机位置：从 Camera 类获取！
     ubo.camPos = camera.Position;
 
-    // 光源位置 (固定在世界空间)
-    ubo.lightPos = glm::vec3(10.0f, 10.0f, 10.0f);
-    ubo.lightColor = glm::vec3(lightIntensity, lightIntensity, lightIntensity);
+    if (autoRotate) {
+        float time = static_cast<float>(glfwGetTime());
+        for (int i = 0; i < 4; i++) {
+            float angle = time * 1.0f + i * (glm::two_pi<float>() / 4.0f);
+            float radius = 3.0f;
+
+            float x = cos(angle) * radius;
+            float z = sin(angle) * radius;
+            float y = 2.0f + sin(time * 2.0f + i) * 0.5f;
+
+            pointLightPositions[i] = glm::vec4(x, y, z, 1.0f);
+        }
+    }
+
+    // 2. 将类成员变量的数据填入 UBO
+    for (int i = 0; i < 4; i++) {
+        ubo.lights[i].position = pointLightPositions[i];
+
+        // 【修改】根据开关决定亮度
+        // 如果开关打开，使用 (颜色 * 全局强度)
+        // 如果开关关闭，直接设为 0 (黑色)
+        if (pointLightOn[i]) {
+            ubo.lights[i].color = glm::vec4(pointLightColors[i] * lightIntensity, 1.0f);
+        }
+        else {
+            ubo.lights[i].color = glm::vec4(0.0f); // 关灯
+        }
+    }
 
     ubo.roughness = roughness;
     ubo.metallic = metallic;
@@ -268,20 +429,53 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
     ubo.useRoughnessMap = useRoughnessMap ? 1 : 0;
     ubo.useAoMap = useAoMap ? 1 : 0;
 
+    ubo.useIBLLighting = useIBLLighting ? 1 : 0;
+
     memcpy(uniformBuffersMapped[currentImage], &ubo, sizeof(ubo));
 }
 
 void PBRApplication::cleanup() {
     cleanupSwapChain();
 
+    cleanupIBLResources();
+
+    // 销毁 Skybox 相关的管线和布局
+    if (skyboxPipeline) vkDestroyPipeline(device, skyboxPipeline, nullptr);
+    if (skyboxPipelineLayout) vkDestroyPipelineLayout(device, skyboxPipelineLayout, nullptr);
+    if (skyboxDescriptorSetLayout) vkDestroyDescriptorSetLayout(device, skyboxDescriptorSetLayout, nullptr);
+
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
     vkDestroyDescriptorPool(device, imguiPool, nullptr);
 
+    /*vkDestroyImageView(device, brdfLUTImageView, nullptr);
+    vkDestroySampler(device, brdfLUTSampler, nullptr);
+    vkDestroyImage(device, brdfLUTImage, nullptr);
+    vkFreeMemory(device, brdfLUTImageMemory, nullptr);
+
+    vkDestroyImageView(device, irradianceCubeImageView, nullptr);
+    vkDestroySampler(device, irradianceCubeSampler, nullptr);
+    vkDestroyImage(device, irradianceCubeImage, nullptr);
+    vkFreeMemory(device, irradianceCubeImageMemory, nullptr);
+
+    vkDestroyImageView(device, prefilterCubeImageView, nullptr);
+    vkDestroySampler(device, prefilterCubeSampler, nullptr);
+    vkDestroyImage(device, prefilterCubeImage, nullptr);
+    vkFreeMemory(device, prefilterCubeImageMemory, nullptr);*/
+
     vkDestroyPipeline(device, graphicsPipeline, nullptr);
     vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
     vkDestroyRenderPass(device, renderPass, nullptr);
+
+    /*vkDestroyPipeline(device, skyboxPipeline, nullptr);
+    vkDestroyPipelineLayout(device, skyboxPipelineLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, skyboxDescriptorSetLayout, nullptr);*/
+
+    /*vkDestroyImageView(device, envCubemapImageView, nullptr);
+    vkDestroySampler(device, envCubemapSampler, nullptr);
+    vkDestroyImage(device, envCubemapImage, nullptr);
+    vkFreeMemory(device, envCubemapImageMemory, nullptr);*/
 
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         vkDestroyBuffer(device, uniformBuffers[i], nullptr);
@@ -295,12 +489,18 @@ void PBRApplication::cleanup() {
     metallicTexture.reset();
     roughnessTexture.reset();
     aoTexture.reset();
+    hdrTexture.reset();
 
     vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
     vkDestroyBuffer(device, indexBuffer, nullptr);
     vkFreeMemory(device, indexBufferMemory, nullptr);
     vkDestroyBuffer(device, vertexBuffer, nullptr);
     vkFreeMemory(device, vertexBufferMemory, nullptr);
+
+    vkDestroyBuffer(device, cubeIndexBuffer, nullptr);
+    vkFreeMemory(device, cubeIndexBufferMemory, nullptr);
+    vkDestroyBuffer(device, cubeVertexBuffer, nullptr);
+    vkFreeMemory(device, cubeVertexBufferMemory, nullptr);
 
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         vkDestroySemaphore(device, renderFinishedSemaphores[i], nullptr);
@@ -438,8 +638,7 @@ void PBRApplication::createGraphicsPipeline() {
 
     VkPipelineShaderStageCreateInfo shaderStages[] = { vertShaderStageInfo, fragShaderStageInfo };
 
-    // 【关键修改】获取顶点绑定描述 
-    // 现在的 Vertex 结构体包含了 Pos, Color, UV, Normal, Tangent
+    // Vertex 结构体包含了 Pos, Color, UV, Normal, Tangent
     auto bindingDescription = Vertex::getBindingDescription();
     auto attributeDescriptions = Vertex::getAttributeDescriptions();
 
@@ -600,13 +799,40 @@ void PBRApplication::createDescriptorSetLayout() {
     aoLayoutBinding.pImmutableSamplers = nullptr;
     aoLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
-    std::array<VkDescriptorSetLayoutBinding, 6> bindings = {
+    // 6: Irradiance Map
+    VkDescriptorSetLayoutBinding irradianceLayoutBinding{};
+    irradianceLayoutBinding.binding = 6;
+    irradianceLayoutBinding.descriptorCount = 1;
+    irradianceLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    irradianceLayoutBinding.pImmutableSamplers = nullptr;
+    irradianceLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    // 7: Prefilter Map
+    VkDescriptorSetLayoutBinding prefilterLayoutBinding{};
+    prefilterLayoutBinding.binding = 7;
+    prefilterLayoutBinding.descriptorCount = 1;
+    prefilterLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    prefilterLayoutBinding.pImmutableSamplers = nullptr;
+    prefilterLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    // 8: BRDF LUT
+    VkDescriptorSetLayoutBinding brdfLayoutBinding{};
+    brdfLayoutBinding.binding = 8;
+    brdfLayoutBinding.descriptorCount = 1;
+    brdfLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    brdfLayoutBinding.pImmutableSamplers = nullptr;
+    brdfLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    std::array<VkDescriptorSetLayoutBinding, 9> bindings = {
        uboLayoutBinding,
        albedoLayoutBinding,
        normalLayoutBinding,
        metallicLayoutBinding,
        roughnessLayoutBinding,
-       aoLayoutBinding
+       aoLayoutBinding,
+       irradianceLayoutBinding,
+       prefilterLayoutBinding,
+       brdfLayoutBinding
     };
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
@@ -627,13 +853,15 @@ void PBRApplication::createDescriptorPool() {
     poolSizes[0].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
 
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[1].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT * 5);
+    poolSizes[1].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT * 8 + 10);
     
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
-    poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+    poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT + 10);
+
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
 
     if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool) != VK_SUCCESS) throw std::runtime_error("failed to create descriptor pool!");
 }
@@ -669,9 +897,21 @@ void PBRApplication::createDescriptorSets() {
         VkDescriptorImageInfo normalInfo = getImageInfo(normalTexture);
         VkDescriptorImageInfo metallicInfo = getImageInfo(metallicTexture);
         VkDescriptorImageInfo roughnessInfo = getImageInfo(roughnessTexture);
-        VkDescriptorImageInfo aoInfo = getImageInfo(aoTexture);
+        VkDescriptorImageInfo aoInfo = getImageInfo(aoTexture); 
+        VkDescriptorImageInfo irradianceInfo{};
+        irradianceInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        irradianceInfo.imageView = irradianceCubeImageView; 
+        irradianceInfo.sampler = irradianceCubeSampler;     
+        VkDescriptorImageInfo prefilterInfo{};
+        prefilterInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        prefilterInfo.imageView = prefilterCubeImageView;
+        prefilterInfo.sampler = prefilterCubeSampler;
+        VkDescriptorImageInfo brdfInfo{};
+        brdfInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        brdfInfo.imageView = brdfLUTImageView;
+        brdfInfo.sampler = brdfLUTSampler;
 
-        std::array<VkWriteDescriptorSet, 6> descriptorWrites{};
+        std::array<VkWriteDescriptorSet, 9> descriptorWrites{};
 
         // Binding 0: UBO
         descriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -726,6 +966,30 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[5].descriptorCount = 1;
         descriptorWrites[5].pImageInfo = &aoInfo;
+
+        descriptorWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        descriptorWrites[6].dstSet = descriptorSets[i];
+        descriptorWrites[6].dstBinding = 6;
+        descriptorWrites[6].dstArrayElement = 0;
+        descriptorWrites[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        descriptorWrites[6].descriptorCount = 1;
+        descriptorWrites[6].pImageInfo = &irradianceInfo;
+
+        descriptorWrites[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        descriptorWrites[7].dstSet = descriptorSets[i];
+        descriptorWrites[7].dstBinding = 7;
+        descriptorWrites[7].dstArrayElement = 0;
+        descriptorWrites[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        descriptorWrites[7].descriptorCount = 1;
+        descriptorWrites[7].pImageInfo = &prefilterInfo;
+
+        descriptorWrites[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        descriptorWrites[8].dstSet = descriptorSets[i];
+        descriptorWrites[8].dstBinding = 8;
+        descriptorWrites[8].dstArrayElement = 0;
+        descriptorWrites[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        descriptorWrites[8].descriptorCount = 1;
+        descriptorWrites[8].pImageInfo = &brdfInfo;
 
         vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
     }
@@ -1017,9 +1281,30 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
     vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
     
+    // 绘制天空盒
+    if (showSkybox) {
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipeline);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipelineLayout, 0, 1, &skyboxDescriptorSet, 0, nullptr);
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &cubeVertexBuffer, offsets);
+        vkCmdBindIndexBuffer(commandBuffer, cubeIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        // Push Constants (View & Proj)
+        struct {
+            glm::mat4 view;
+            glm::mat4 proj;
+        } pushBlock;
+        pushBlock.view = camera.GetViewMatrix();
+        pushBlock.proj = glm::perspective(glm::radians(camera.Zoom), swapChainObj->swapChainExtent.width / (float)swapChainObj->swapChainExtent.height, 0.1f, 100.0f);
+        pushBlock.proj[1][1] *= -1;
+        vkCmdPushConstants(commandBuffer, skyboxPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushBlock), &pushBlock);
+        // 绘制 Cube (36 个顶点)
+        vkCmdDrawIndexed(commandBuffer, 36, 1, 0, 0, 0);
+    }
+
+
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
 
     vkCmdEndRenderPass(commandBuffer);
+
     if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) throw std::runtime_error("failed to record command buffer!");
 }
 
@@ -1063,7 +1348,7 @@ void PBRApplication::createDepthResources() {
 
 // 创建纹理图像，加载图像数据，创建 VkImage 对象，生成 MIP 贴图
 // 细节->布局转换：从未定义到传输目标，再到着色器读取
-void PBRApplication::createTextureImage() {
+/*void PBRApplication::createTextureImage() {
     int texWidth, texHeight, texChannels;
     stbi_uc* pixels = stbi_load(TEXTURE_PATH.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
     VkDeviceSize imageSize = texWidth * texHeight * 4;
@@ -1107,7 +1392,7 @@ void PBRApplication::createTextureSampler() {
     samplerInfo.mipLodBias = 0.0f;
     if (vkCreateSampler(device, &samplerInfo, nullptr, &textureSampler) != VK_SUCCESS) throw std::runtime_error("failed to create texture sampler!");
 }
-
+*/
 
 VkFormat PBRApplication::findSupportedFormat(const std::vector<VkFormat>& candidates, VkImageTiling tiling, VkFormatFeatureFlags features) {
     for (VkFormat format : candidates) {
@@ -1209,4 +1494,1113 @@ void PBRApplication::scanTexturesDirectory() {
             }
         }
     }
+}
+
+void PBRApplication::convertHDRToCubemap() {
+    std::cout << "Converting HDR to Cubemap..." << std::endl;
+
+    VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT; // 使用半精度浮点
+    int32_t dim = 2048; // Cubemap 分辨率
+    uint32_t numMips = static_cast<uint32_t>(floor(log2(dim))) + 1;
+    // ==========================================
+    // 1. 创建 Cubemap Image 对象
+    // ==========================================
+    VkImageCreateInfo imageCI{};
+    imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageCI.imageType = VK_IMAGE_TYPE_2D;
+    imageCI.format = format;
+    imageCI.extent = { (uint32_t)dim, (uint32_t)dim, 1 };
+    imageCI.mipLevels = numMips;
+    imageCI.arrayLayers = 6;
+    imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageCI.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+
+    VK_CHECK(vkCreateImage(device, &imageCI, nullptr, &envCubemapImage));
+
+    // 分配内存
+    VkMemoryRequirements memReqs;
+    vkGetImageMemoryRequirements(device, envCubemapImage, &memReqs);
+    VkMemoryAllocateInfo memAllocInfo{};
+    memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memAllocInfo.allocationSize = memReqs.size;
+    memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK_CHECK(vkAllocateMemory(device, &memAllocInfo, nullptr, &envCubemapImageMemory));
+    VK_CHECK(vkBindImageMemory(device, envCubemapImage, envCubemapImageMemory, 0));
+
+    // 创建整体 View (用于后续采样)
+    VkImageViewCreateInfo viewCI{};
+    viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+    viewCI.format = format;
+    viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, numMips, 0, 6 };
+    viewCI.image = envCubemapImage;
+    VK_CHECK(vkCreateImageView(device, &viewCI, nullptr, &envCubemapImageView));
+
+    // 创建 Sampler
+    VkSamplerCreateInfo samplerCI{};
+    samplerCI.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCI.magFilter = VK_FILTER_LINEAR;
+    samplerCI.minFilter = VK_FILTER_LINEAR;
+    samplerCI.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samplerCI.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.minLod = 0.0f;
+    samplerCI.maxLod = (float)numMips;
+    samplerCI.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    VK_CHECK(vkCreateSampler(device, &samplerCI, nullptr, &envCubemapSampler));
+
+    // ==========================================
+    // 2. 准备渲染管线资源
+    // ==========================================
+
+    // A. RenderPass (离屏渲染)
+    VkAttachmentDescription attDesc{};
+    attDesc.format = format;
+    attDesc.samples = VK_SAMPLE_COUNT_1_BIT;
+    attDesc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attDesc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attDesc.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attDesc.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+
+    VkSubpassDescription subpassDescription{};
+    subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpassDescription.colorAttachmentCount = 1;
+    subpassDescription.pColorAttachments = &colorRef;
+
+    VkRenderPassCreateInfo renderPassCI{};
+    renderPassCI.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassCI.attachmentCount = 1;
+    renderPassCI.pAttachments = &attDesc;
+    renderPassCI.subpassCount = 1;
+    renderPassCI.pSubpasses = &subpassDescription;
+
+    VkRenderPass renderPass;
+    VK_CHECK(vkCreateRenderPass(device, &renderPassCI, nullptr, &renderPass));
+
+    // B. Descriptor Set Layout
+    VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+    VkDescriptorSetLayoutCreateInfo layoutCI = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding };
+    VkDescriptorSetLayout descriptorSetLayout;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutCI, nullptr, &descriptorSetLayout));
+
+    // C. Descriptor Pool & Set
+    VkDescriptorPoolSize poolSize = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+    VkDescriptorPoolCreateInfo poolCI = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &poolSize };
+    VkDescriptorPool descriptorPool;
+    VK_CHECK(vkCreateDescriptorPool(device, &poolCI, nullptr, &descriptorPool));
+
+    VkDescriptorSetAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool, 1, &descriptorSetLayout };
+    VkDescriptorSet descriptorSet;
+    VK_CHECK(vkAllocateDescriptorSets(device, &allocInfo, &descriptorSet));
+
+    VkDescriptorImageInfo imageInfo = { hdrTexture->getSampler(), hdrTexture->getImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet writeDescriptorSet = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr };
+    vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
+
+    // D. Pipeline Layout (Push Constants)
+    VkPushConstantRange pushConstantRange = { VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::mat4) * 2 };
+    VkPipelineLayoutCreateInfo pipelineLayoutCI = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &descriptorSetLayout, 1, &pushConstantRange };
+    VkPipelineLayout pipelineLayout;
+    VK_CHECK(vkCreatePipelineLayout(device, &pipelineLayoutCI, nullptr, &pipelineLayout));
+
+    // E. Pipeline
+    auto vertCode = readFile("shaders/cubemapvert.spv");
+    auto fragCode = readFile("shaders/cubemapfrag.spv");
+    VkShaderModule vertModule = createShaderModule(vertCode);
+    VkShaderModule fragModule = createShaderModule(fragCode);
+
+    VkPipelineInputAssemblyStateCreateInfo inputAssemblyState = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineRasterizationStateCreateInfo rasterizationState = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
+    VkPipelineColorBlendAttachmentState blendAttachmentState = {
+    VK_FALSE,
+    VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+    VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+    0xF
+    };
+    VkPipelineColorBlendStateCreateInfo colorBlendState = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &blendAttachmentState };
+    VkPipelineDepthStencilStateCreateInfo depthStencilState = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_FALSE, VK_FALSE };
+    VkViewport viewport = { 0.0f, 0.0f, (float)dim, (float)dim, 0.0f, 1.0f };
+    VkRect2D scissor = { {0, 0}, {(uint32_t)dim, (uint32_t)dim} };
+    VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor };
+    VkPipelineMultisampleStateCreateInfo multisampleState = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT };
+
+    // 使用 Vertex::getBindingDescription()
+    auto bindingDescription = Vertex::getBindingDescription();
+    auto attributeDescriptions = Vertex::getAttributeDescriptions();
+    VkPipelineVertexInputStateCreateInfo vertexInputState = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &bindingDescription, (uint32_t)attributeDescriptions.size(), attributeDescriptions.data() };
+
+    VkPipelineShaderStageCreateInfo shaderStages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertModule, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragModule, "main" }
+    };
+
+    VkGraphicsPipelineCreateInfo pipelineCI = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 2, shaderStages, &vertexInputState, &inputAssemblyState, nullptr, &viewportState, &rasterizationState, &multisampleState, &depthStencilState, &colorBlendState, nullptr, pipelineLayout, renderPass, 0 };
+    VkPipeline pipeline;
+    VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &pipeline));
+
+    // ==========================================
+    // 3. 渲染 6 个面
+    // ==========================================
+
+    // 视图矩阵 (顺序: +X, -X, +Y, -Y, +Z, -Z)
+    glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
+    captureProjection[1][1] *= -1;
+    glm::mat4 captureViews[] = {
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(1.0f,  0.0f,  0.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(-1.0f,  0.0f,  0.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f,  0.0f), glm::vec3(0.0f,  0.0f, -1.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  1.0f,  0.0f), glm::vec3(0.0f,  0.0f,  1.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  0.0f,  1.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  0.0f, -1.0f), glm::vec3(0.0f, -1.0f,  0.0f))
+    };
+
+    // 预先创建所有 Framebuffer
+    std::vector<VkFramebuffer> framebuffers;
+    std::vector<VkImageView> layerImageViews;
+
+    for (uint32_t i = 0; i < 6; i++) {
+        VkImageViewCreateInfo layerViewCI{};
+        layerViewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        layerViewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        layerViewCI.format = format;
+        layerViewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, i, 1 }; // BaseMip=0, Layer=i
+        layerViewCI.image = envCubemapImage;
+
+        VkImageView layerView;
+        VK_CHECK(vkCreateImageView(device, &layerViewCI, nullptr, &layerView));
+        layerImageViews.push_back(layerView);
+
+        VkFramebufferCreateInfo fbCI = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, renderPass, 1, &layerView, (uint32_t)dim, (uint32_t)dim, 1 };
+        VkFramebuffer fb;
+        VK_CHECK(vkCreateFramebuffer(device, &fbCI, nullptr, &fb));
+        framebuffers.push_back(fb);
+    }
+
+    // 开始录制命令
+    VkCommandBuffer cmd = beginSingleTimeCommands();
+
+    // 转变布局：UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL (准备渲染)
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = envCubemapImage;
+    barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, numMips, 0, 6 };
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    for (uint32_t i = 0; i < 6; i++) {
+        VkRenderPassBeginInfo renderPassInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, renderPass, framebuffers[i], {{0, 0}, {(uint32_t)dim, (uint32_t)dim}}, 1, nullptr };
+        VkClearValue clearVal = { 0.0f, 0.0f, 0.2f, 1.0f };
+        renderPassInfo.pClearValues = &clearVal;
+
+        vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+
+        struct {
+            glm::mat4 view;
+            glm::mat4 proj;
+        } pushBlock;
+        pushBlock.view = captureViews[i];
+        pushBlock.proj = captureProjection;
+
+        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushBlock), &pushBlock);
+
+        VkDeviceSize offsets[] = { 0 };
+        vkCmdBindVertexBuffers(cmd, 0, 1, &cubeVertexBuffer, offsets);
+        vkCmdBindIndexBuffer(cmd, cubeIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, static_cast<uint32_t>(cubeIndices.size()), 1, 0, 0, 0);
+
+        vkCmdEndRenderPass(cmd);
+    }
+
+    // ==========================================
+    // 4. 生成 Mipmaps (手动 Barrier)
+    // ==========================================
+    // 渲染完成后，Image Layout 是 COLOR_ATTACHMENT_OPTIMAL (Mip 0)
+    // 我们需要把它转成 TRANSFER_SRC_OPTIMAL 来生成下一级 Mip
+
+    barrier.subresourceRange.baseMipLevel = 0;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    for (uint32_t i = 1; i < numMips; i++) {
+        VkImageBlit blit{};
+        // Source
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.layerCount = 6;
+        blit.srcSubresource.mipLevel = i - 1;
+        blit.srcOffsets[1] = { int32_t(dim >> (i - 1)), int32_t(dim >> (i - 1)), 1 };
+
+        // Dest
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.layerCount = 6;
+        blit.dstSubresource.mipLevel = i;
+        blit.dstOffsets[1] = { int32_t(dim >> i), int32_t(dim >> i), 1 };
+
+        // 转换当前层级 i 为 DST_OPTIMAL
+        VkImageMemoryBarrier barrierMips{};
+        barrierMips.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrierMips.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrierMips.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrierMips.srcAccessMask = 0;
+        barrierMips.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrierMips.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrierMips.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrierMips.image = envCubemapImage;
+        barrierMips.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i, 1, 0, 6 };
+
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrierMips);
+
+        // Blit
+        vkCmdBlitImage(cmd, envCubemapImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, envCubemapImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+        // 转换当前层级 i 为 SRC_OPTIMAL (为下一次循环做准备)
+        barrierMips.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrierMips.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrierMips.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrierMips.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrierMips);
+    }
+
+    // 最后，将所有 Mip 层级转换为 SHADER_READ_ONLY_OPTIMAL
+    barrier.subresourceRange.baseMipLevel = 0;
+    barrier.subresourceRange.levelCount = numMips;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    endSingleTimeCommands(cmd); // 提交并等待
+
+    // ==========================================
+    // 5. 资源清理
+    // ==========================================
+    for (auto fb : framebuffers) vkDestroyFramebuffer(device, fb, nullptr);
+    for (auto view : layerImageViews) vkDestroyImageView(device, view, nullptr);
+
+    vkDestroyRenderPass(device, renderPass, nullptr);
+    vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vkDestroyShaderModule(device, vertModule, nullptr);
+    vkDestroyShaderModule(device, fragModule, nullptr);
+
+    std::cout << "Cubemap conversion finished!" << std::endl;
+}
+
+void PBRApplication::generateIrradianceCube() {
+    std::cout << "Generating Irradiance Cubemap..." << std::endl;
+
+    VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    int32_t dim = 32; // 漫反射只需要很小的分辨率
+    uint32_t numMips = 1; // 不需要 Mipmaps
+
+    // 1. 创建 Image
+    VkImageCreateInfo imageCI{};
+    imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageCI.imageType = VK_IMAGE_TYPE_2D;
+    imageCI.format = format;
+    imageCI.extent = { (uint32_t)dim, (uint32_t)dim, 1 };
+    imageCI.mipLevels = numMips;
+    imageCI.arrayLayers = 6;
+    imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageCI.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+
+    VK_CHECK(vkCreateImage(device, &imageCI, nullptr, &irradianceCubeImage));
+
+    VkMemoryRequirements memReqs;
+    vkGetImageMemoryRequirements(device, irradianceCubeImage, &memReqs);
+    VkMemoryAllocateInfo memAllocInfo{};
+    memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memAllocInfo.allocationSize = memReqs.size;
+    memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK_CHECK(vkAllocateMemory(device, &memAllocInfo, nullptr, &irradianceCubeImageMemory));
+    VK_CHECK(vkBindImageMemory(device, irradianceCubeImage, irradianceCubeImageMemory, 0));
+
+    // View
+    VkImageViewCreateInfo viewCI{};
+    viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+    viewCI.format = format;
+    viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, numMips, 0, 6 };
+    viewCI.image = irradianceCubeImage;
+    VK_CHECK(vkCreateImageView(device, &viewCI, nullptr, &irradianceCubeImageView));
+
+    // Sampler
+    VkSamplerCreateInfo samplerCI{};
+    samplerCI.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCI.magFilter = VK_FILTER_LINEAR;
+    samplerCI.minFilter = VK_FILTER_LINEAR;
+    samplerCI.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samplerCI.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.minLod = 0.0f;
+    samplerCI.maxLod = (float)numMips;
+    samplerCI.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    VK_CHECK(vkCreateSampler(device, &samplerCI, nullptr, &irradianceCubeSampler));
+
+    // 2. 准备管线
+    // RenderPass
+    VkAttachmentDescription attDesc{};
+    attDesc.format = format;
+    attDesc.samples = VK_SAMPLE_COUNT_1_BIT;
+    attDesc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attDesc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attDesc.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attDesc.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subpassDescription{};
+    subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpassDescription.colorAttachmentCount = 1;
+    subpassDescription.pColorAttachments = &colorRef;
+
+    VkRenderPassCreateInfo renderPassCI{};
+    renderPassCI.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassCI.attachmentCount = 1;
+    renderPassCI.pAttachments = &attDesc;
+    renderPassCI.subpassCount = 1;
+    renderPassCI.pSubpasses = &subpassDescription;
+
+    VkRenderPass renderPass;
+    VK_CHECK(vkCreateRenderPass(device, &renderPassCI, nullptr, &renderPass));
+
+    // DescriptorSet (绑定 envCubemap 作为输入)
+    VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+    VkDescriptorSetLayoutCreateInfo layoutCI = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding };
+    VkDescriptorSetLayout descriptorSetLayout;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutCI, nullptr, &descriptorSetLayout));
+
+    VkDescriptorPoolSize poolSize = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+    VkDescriptorPoolCreateInfo poolCI = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &poolSize };
+    VkDescriptorPool descriptorPool;
+    VK_CHECK(vkCreateDescriptorPool(device, &poolCI, nullptr, &descriptorPool));
+
+    VkDescriptorSetAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool, 1, &descriptorSetLayout };
+    VkDescriptorSet descriptorSet;
+    VK_CHECK(vkAllocateDescriptorSets(device, &allocInfo, &descriptorSet));
+
+    // 【关键】输入源是我们之前生成的 envCubemap
+    VkDescriptorImageInfo imageInfo = { envCubemapSampler, envCubemapImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet writeDescriptorSet = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr };
+    vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
+
+    // Pipeline
+    VkPushConstantRange pushConstantRange = { VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::mat4) * 2 };
+    VkPipelineLayoutCreateInfo pipelineLayoutCI = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &descriptorSetLayout, 1, &pushConstantRange };
+    VkPipelineLayout pipelineLayout;
+    VK_CHECK(vkCreatePipelineLayout(device, &pipelineLayoutCI, nullptr, &pipelineLayout));
+
+    auto vertCode = readFile("shaders/cubemapvert.spv"); 
+    auto fragCode = readFile("shaders/irradiancefrag.spv"); 
+    VkShaderModule vertModule = createShaderModule(vertCode);
+    VkShaderModule fragModule = createShaderModule(fragCode);
+
+    // Pipeline States (简化版，直接复用之前的设置)
+    VkPipelineInputAssemblyStateCreateInfo inputAssemblyState = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineRasterizationStateCreateInfo rasterizationState = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
+    VkPipelineColorBlendAttachmentState blendAttachmentState{};
+    blendAttachmentState.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo colorBlendState = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &blendAttachmentState };
+    VkPipelineDepthStencilStateCreateInfo depthStencilState = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_FALSE, VK_FALSE };
+    VkViewport viewport = { 0.0f, 0.0f, (float)dim, (float)dim, 0.0f, 1.0f };
+    VkRect2D scissor = { {0, 0}, {(uint32_t)dim, (uint32_t)dim} };
+    VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor };
+    VkPipelineMultisampleStateCreateInfo multisampleState = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT };
+
+    auto bindingDescription = Vertex::getBindingDescription();
+    auto attributeDescriptions = Vertex::getAttributeDescriptions();
+    VkPipelineVertexInputStateCreateInfo vertexInputState = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &bindingDescription, (uint32_t)attributeDescriptions.size(), attributeDescriptions.data() };
+
+    VkPipelineShaderStageCreateInfo shaderStages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertModule, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragModule, "main" }
+    };
+
+    VkGraphicsPipelineCreateInfo pipelineCI = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 2, shaderStages, &vertexInputState, &inputAssemblyState, nullptr, &viewportState, &rasterizationState, &multisampleState, &depthStencilState, &colorBlendState, nullptr, pipelineLayout, renderPass, 0 };
+    VkPipeline pipeline;
+    VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &pipeline));
+
+    // 3. 渲染 6 面
+    glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
+    captureProjection[1][1] *= -1;
+    glm::mat4 captureViews[] = {
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(1.0f,  0.0f,  0.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(-1.0f,  0.0f,  0.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f,  0.0f), glm::vec3(0.0f,  0.0f, -1.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  1.0f,  0.0f), glm::vec3(0.0f,  0.0f,  1.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  0.0f,  1.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  0.0f, -1.0f), glm::vec3(0.0f, -1.0f,  0.0f))
+    };
+
+    std::vector<VkFramebuffer> framebuffers;
+    std::vector<VkImageView> layerViews;
+
+    for (uint32_t i = 0; i < 6; i++) {
+        VkImageViewCreateInfo layerViewCI{};
+        layerViewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        layerViewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        layerViewCI.format = format;
+        layerViewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, i, 1 };
+        layerViewCI.image = irradianceCubeImage;
+        VkImageView layerView;
+        VK_CHECK(vkCreateImageView(device, &layerViewCI, nullptr, &layerView));
+        layerViews.push_back(layerView);
+
+        VkFramebufferCreateInfo fbCI = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, renderPass, 1, &layerView, (uint32_t)dim, (uint32_t)dim, 1 };
+        VkFramebuffer fb;
+        VK_CHECK(vkCreateFramebuffer(device, &fbCI, nullptr, &fb));
+        framebuffers.push_back(fb);
+    }
+
+    VkCommandBuffer cmd = beginSingleTimeCommands();
+
+    // Barrier: Undefined -> Color Att
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = irradianceCubeImage;
+    barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6 };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    for (uint32_t i = 0; i < 6; i++) {
+        VkRenderPassBeginInfo renderPassInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, renderPass, framebuffers[i], {{0, 0}, {(uint32_t)dim, (uint32_t)dim}}, 1, nullptr };
+        VkClearValue clearVal = { 0.0f, 0.0f, 0.2f, 1.0f };
+        renderPassInfo.pClearValues = &clearVal;
+
+        vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+        // 关键：视口
+        VkViewport viewport{};
+        viewport.x = 0.0f; viewport.y = 0.0f; viewport.width = (float)dim; viewport.height = (float)dim; viewport.minDepth = 0.0f; viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        VkRect2D scissor{}; scissor.offset = { 0, 0 }; scissor.extent = { (uint32_t)dim, (uint32_t)dim };
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+
+        struct { glm::mat4 view; glm::mat4 proj; } pushBlock;
+        pushBlock.view = captureViews[i];
+        pushBlock.proj = captureProjection;
+        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushBlock), &pushBlock);
+
+        VkDeviceSize offsets[] = { 0 };
+        vkCmdBindVertexBuffers(cmd, 0, 1, &cubeVertexBuffer, offsets);
+        vkCmdBindIndexBuffer(cmd, cubeIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, static_cast<uint32_t>(cubeIndices.size()), 1, 0, 0, 0);
+
+        vkCmdEndRenderPass(cmd);
+    }
+
+    endSingleTimeCommands(cmd);
+
+    // 清理
+    for (auto fb : framebuffers) vkDestroyFramebuffer(device, fb, nullptr);
+    for (auto view : layerViews) vkDestroyImageView(device, view, nullptr);
+    vkDestroyRenderPass(device, renderPass, nullptr);
+    vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vkDestroyShaderModule(device, vertModule, nullptr);
+    vkDestroyShaderModule(device, fragModule, nullptr);
+
+    std::cout << "Irradiance map generated!" << std::endl;
+}
+
+void PBRApplication::generatePrefilteredCube() {
+    std::cout << "Generating Prefiltered Cubemap..." << std::endl;
+
+    VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    int32_t dim = 512; // 分辨率 (对于反射来说足够了)
+    uint32_t numMips = static_cast<uint32_t>(floor(log2(dim))) + 1;
+
+    // 1. 创建 Image
+    VkImageCreateInfo imageCI{};
+    imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageCI.imageType = VK_IMAGE_TYPE_2D;
+    imageCI.format = format;
+    imageCI.extent = { (uint32_t)dim, (uint32_t)dim, 1 };
+    imageCI.mipLevels = numMips;
+    imageCI.arrayLayers = 6;
+    imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageCI.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+
+    VK_CHECK(vkCreateImage(device, &imageCI, nullptr, &prefilterCubeImage));
+
+    VkMemoryRequirements memReqs;
+    vkGetImageMemoryRequirements(device, prefilterCubeImage, &memReqs);
+    VkMemoryAllocateInfo memAllocInfo{};
+    memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memAllocInfo.allocationSize = memReqs.size;
+    memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK_CHECK(vkAllocateMemory(device, &memAllocInfo, nullptr, &prefilterCubeImageMemory));
+    VK_CHECK(vkBindImageMemory(device, prefilterCubeImage, prefilterCubeImageMemory, 0));
+
+    // View (整体)
+    VkImageViewCreateInfo viewCI{};
+    viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+    viewCI.format = format;
+    viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, numMips, 0, 6 };
+    viewCI.image = prefilterCubeImage;
+    VK_CHECK(vkCreateImageView(device, &viewCI, nullptr, &prefilterCubeImageView));
+
+    // Sampler (开启 Mipmap)
+    VkSamplerCreateInfo samplerCI{};
+    samplerCI.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCI.magFilter = VK_FILTER_LINEAR;
+    samplerCI.minFilter = VK_FILTER_LINEAR;
+    samplerCI.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samplerCI.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.minLod = 0.0f;
+    samplerCI.maxLod = (float)numMips;
+    samplerCI.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    VK_CHECK(vkCreateSampler(device, &samplerCI, nullptr, &prefilterCubeSampler));
+
+    // 2. 准备管线
+    // RenderPass
+    VkAttachmentDescription attDesc{};
+    attDesc.format = format;
+    attDesc.samples = VK_SAMPLE_COUNT_1_BIT;
+    attDesc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attDesc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attDesc.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attDesc.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subpassDescription{};
+    subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpassDescription.colorAttachmentCount = 1;
+    subpassDescription.pColorAttachments = &colorRef;
+
+    VkRenderPassCreateInfo renderPassCI{};
+    renderPassCI.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassCI.attachmentCount = 1;
+    renderPassCI.pAttachments = &attDesc;
+    renderPassCI.subpassCount = 1;
+    renderPassCI.pSubpasses = &subpassDescription;
+
+    VkRenderPass renderPass;
+    VK_CHECK(vkCreateRenderPass(device, &renderPassCI, nullptr, &renderPass));
+
+    // DescriptorSet
+    VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+    VkDescriptorSetLayoutCreateInfo layoutCI = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding };
+    VkDescriptorSetLayout descriptorSetLayout;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutCI, nullptr, &descriptorSetLayout));
+
+    VkDescriptorPoolSize poolSize = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+    VkDescriptorPoolCreateInfo poolCI = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &poolSize };
+    VkDescriptorPool descriptorPool;
+    VK_CHECK(vkCreateDescriptorPool(device, &poolCI, nullptr, &descriptorPool));
+
+    VkDescriptorSetAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool, 1, &descriptorSetLayout };
+    VkDescriptorSet descriptorSet;
+    VK_CHECK(vkAllocateDescriptorSets(device, &allocInfo, &descriptorSet));
+
+    // 绑定 Environment Map (注意：这里用的是之前生成的 envCubemap，不是 hdrTexture)
+    VkDescriptorImageInfo imageInfo = { envCubemapSampler, envCubemapImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet writeDescriptorSet = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr };
+    vkUpdateDescriptorSets(device, 1, &writeDescriptorSet, 0, nullptr);
+
+    // Pipeline Layout (增加 PushConstant 大小，因为要传 roughness)
+    // float roughness 占 4 字节，mat4*2 占 128 字节 -> 132 字节
+    VkPushConstantRange pushConstantRange = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(glm::mat4) * 2 + sizeof(float) };
+    VkPipelineLayoutCreateInfo pipelineLayoutCI = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &descriptorSetLayout, 1, &pushConstantRange };
+    VkPipelineLayout pipelineLayout;
+    VK_CHECK(vkCreatePipelineLayout(device, &pipelineLayoutCI, nullptr, &pipelineLayout));
+
+    // Shaders
+    auto vertCode = readFile("shaders/cubemapvert.spv");
+    auto fragCode = readFile("shaders/prefilterfrag.spv"); // 新 shader
+    VkShaderModule vertModule = createShaderModule(vertCode);
+    VkShaderModule fragModule = createShaderModule(fragCode);
+
+    // Pipeline States (简化)
+    VkPipelineInputAssemblyStateCreateInfo inputAssemblyState = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineRasterizationStateCreateInfo rasterizationState = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
+    VkPipelineColorBlendAttachmentState blendAttachmentState{};
+    blendAttachmentState.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo colorBlendState = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &blendAttachmentState };
+    VkPipelineDepthStencilStateCreateInfo depthStencilState = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_FALSE, VK_FALSE };
+
+    // Viewport 是动态的，因为 Mipmap 大小会变
+    VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr };
+    std::vector<VkDynamicState> dynamicStates = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dynamicState = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, (uint32_t)dynamicStates.size(), dynamicStates.data() };
+
+    VkPipelineMultisampleStateCreateInfo multisampleState = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT };
+
+    auto bindingDescription = Vertex::getBindingDescription();
+    auto attributeDescriptions = Vertex::getAttributeDescriptions();
+    VkPipelineVertexInputStateCreateInfo vertexInputState = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &bindingDescription, (uint32_t)attributeDescriptions.size(), attributeDescriptions.data() };
+
+    VkPipelineShaderStageCreateInfo shaderStages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertModule, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragModule, "main" }
+    };
+
+    VkGraphicsPipelineCreateInfo pipelineCI = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 2, shaderStages, &vertexInputState, &inputAssemblyState, nullptr, &viewportState, &rasterizationState, &multisampleState, &depthStencilState, &colorBlendState, &dynamicState, pipelineLayout, renderPass, 0 };
+    VkPipeline pipeline;
+    VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &pipeline));
+
+    // 3. 渲染循环 (多级 Mipmap)
+    glm::mat4 captureProjection = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 10.0f);
+    captureProjection[1][1] *= -1;
+    glm::mat4 captureViews[] = {
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(1.0f,  0.0f,  0.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(-1.0f,  0.0f,  0.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f, -1.0f,  0.0f), glm::vec3(0.0f,  0.0f, -1.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  1.0f,  0.0f), glm::vec3(0.0f,  0.0f,  1.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  0.0f,  1.0f), glm::vec3(0.0f, -1.0f,  0.0f)),
+        glm::lookAt(glm::vec3(0.0f, 0.0f, 0.0f), glm::vec3(0.0f,  0.0f, -1.0f), glm::vec3(0.0f, -1.0f,  0.0f))
+    };
+
+    std::vector<VkFramebuffer> tempFramebuffers;
+    std::vector<VkImageView> tempImageViews;
+
+    VkCommandBuffer cmd = beginSingleTimeCommands();
+
+    // 转换布局：Undefined -> Transfer Dst (因为我们要渲染到它)
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcAccessMask = 0;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = prefilterCubeImage;
+    barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, numMips, 0, 6 };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    // 外层循环：遍历 Mipmap 层级
+    for (uint32_t mip = 0; mip < numMips; mip++) {
+        // 计算当前层级的 roughness
+        float roughness = (float)mip / (float)(numMips - 1);
+
+        // 计算当前层级的尺寸
+        uint32_t mipWidth = static_cast<uint32_t>(dim * std::pow(0.5, mip));
+        uint32_t mipHeight = static_cast<uint32_t>(dim * std::pow(0.5, mip));
+
+        // 转换当前 Mip 层级为 Color Attachment (准备渲染)
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; // 或者是上一轮的状态，这里简化处理
+        barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.subresourceRange.baseMipLevel = mip;
+        barrier.subresourceRange.levelCount = 1;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+        // 内层循环：渲染 6 个面
+        for (uint32_t i = 0; i < 6; i++) {
+            // 为当前 mip 的当前 face 创建一个临时的 ImageView 和 Framebuffer
+            VkImageViewCreateInfo layerViewCI{};
+            layerViewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            layerViewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            layerViewCI.format = format;
+            layerViewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, i, 1 }; // 特定 Mip, 特定 Face
+            layerViewCI.image = prefilterCubeImage;
+
+            VkImageView layerView;
+            VK_CHECK(vkCreateImageView(device, &layerViewCI, nullptr, &layerView));
+
+            tempImageViews.push_back(layerView);
+
+            VkFramebufferCreateInfo fbCI = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, renderPass, 1, &layerView, mipWidth, mipHeight, 1 };
+            VkFramebuffer fb;
+            VK_CHECK(vkCreateFramebuffer(device, &fbCI, nullptr, &fb));
+
+            tempFramebuffers.push_back(fb);
+
+            // Render
+            VkRenderPassBeginInfo renderPassInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, renderPass, fb, {{0, 0}, {mipWidth, mipHeight}}, 1, nullptr };
+            VkClearValue clearVal = { 0.0f, 0.0f, 0.2f, 1.0f };
+            renderPassInfo.pClearValues = &clearVal;
+
+            vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+            // 动态视口
+            VkViewport viewport{};
+            viewport.width = (float)mipWidth; viewport.height = (float)mipHeight; viewport.minDepth = 0.0f; viewport.maxDepth = 1.0f;
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            VkRect2D scissor{}; scissor.extent = { mipWidth, mipHeight };
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+
+            struct { glm::mat4 view; glm::mat4 proj; float roughness; } pushBlock;
+            pushBlock.view = captureViews[i];
+            pushBlock.proj = captureProjection;
+            pushBlock.roughness = roughness; // 传入 Roughness
+
+            vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushBlock), &pushBlock);
+
+            VkDeviceSize offsets[] = { 0 };
+            vkCmdBindVertexBuffers(cmd, 0, 1, &cubeVertexBuffer, offsets);
+            vkCmdBindIndexBuffer(cmd, cubeIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(cmd, static_cast<uint32_t>(cubeIndices.size()), 1, 0, 0, 0);
+
+            vkCmdEndRenderPass(cmd);
+
+            // 记得要在这里销毁临时的 view 和 fb，但因为命令还没提交，必须延迟销毁
+            // 为了代码简单，我们先不销毁，或者用 vector 存起来最后销毁
+            // (实际生产中应该用 vector 存起来，这里省略)
+            // ... vector.push_back(fb); vector.push_back(layerView);
+        }
+
+        // 转换回 Shader Read Only (为下一级或者最终使用做准备)
+        barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    }
+
+    endSingleTimeCommands(cmd);
+
+    for (auto fb : tempFramebuffers) {
+        vkDestroyFramebuffer(device, fb, nullptr);
+    }
+    for (auto view : tempImageViews) {
+        vkDestroyImageView(device, view, nullptr);
+    }
+
+    // ... 清理资源 (RenderPass, Layout, Pipeline, Framebuffers...)
+    vkDestroyRenderPass(device, renderPass, nullptr);
+    vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vkDestroyShaderModule(device, vertModule, nullptr);
+    vkDestroyShaderModule(device, fragModule, nullptr);
+    // 别忘了清理循环里创建的 fb 和 view (如果没用 vector 存，这里会泄露)
+
+    std::cout << "Prefilter map generated!" << std::endl;
+}
+
+void PBRApplication::generateBRDFLUT() {
+    std::cout << "Generating BRDF LUT..." << std::endl;
+
+    VkFormat format = VK_FORMAT_R16G16_SFLOAT; // RG16 浮点，只需要两个通道
+    int32_t dim = 512;
+
+    // 1. 创建 Image (2D)
+    VkImageCreateInfo imageCI{};
+    imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageCI.imageType = VK_IMAGE_TYPE_2D;
+    imageCI.format = format;
+    imageCI.extent = { (uint32_t)dim, (uint32_t)dim, 1 };
+    imageCI.mipLevels = 1;
+    imageCI.arrayLayers = 1;
+    imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageCI.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; // 既作为输出，也作为输入
+
+    VK_CHECK(vkCreateImage(device, &imageCI, nullptr, &brdfLUTImage));
+
+    VkMemoryRequirements memReqs;
+    vkGetImageMemoryRequirements(device, brdfLUTImage, &memReqs);
+    VkMemoryAllocateInfo memAllocInfo{};
+    memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memAllocInfo.allocationSize = memReqs.size;
+    memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK_CHECK(vkAllocateMemory(device, &memAllocInfo, nullptr, &brdfLUTImageMemory));
+    VK_CHECK(vkBindImageMemory(device, brdfLUTImage, brdfLUTImageMemory, 0));
+
+    // View
+    VkImageViewCreateInfo viewCI{};
+    viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewCI.format = format;
+    viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    viewCI.image = brdfLUTImage;
+    VK_CHECK(vkCreateImageView(device, &viewCI, nullptr, &brdfLUTImageView));
+
+    // Sampler (Clamp to Edge 很重要，防止边缘采样出错)
+    VkSamplerCreateInfo samplerCI{};
+    samplerCI.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerCI.magFilter = VK_FILTER_LINEAR;
+    samplerCI.minFilter = VK_FILTER_LINEAR;
+    samplerCI.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    samplerCI.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerCI.minLod = 0.0f;
+    samplerCI.maxLod = 1.0f;
+    VK_CHECK(vkCreateSampler(device, &samplerCI, nullptr, &brdfLUTSampler));
+
+    // 2. 准备管线
+    // RenderPass
+    VkAttachmentDescription attDesc{};
+    attDesc.format = format;
+    attDesc.samples = VK_SAMPLE_COUNT_1_BIT;
+    attDesc.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attDesc.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attDesc.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attDesc.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkAttachmentReference colorRef = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subpassDescription{};
+    subpassDescription.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpassDescription.colorAttachmentCount = 1;
+    subpassDescription.pColorAttachments = &colorRef;
+
+    VkRenderPassCreateInfo renderPassCI{};
+    renderPassCI.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    renderPassCI.attachmentCount = 1;
+    renderPassCI.pAttachments = &attDesc;
+    renderPassCI.subpassCount = 1;
+    renderPassCI.pSubpasses = &subpassDescription;
+
+    VkRenderPass renderPass;
+    VK_CHECK(vkCreateRenderPass(device, &renderPassCI, nullptr, &renderPass));
+
+    // Framebuffer
+    VkFramebufferCreateInfo fbCI = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0, renderPass, 1, &brdfLUTImageView, (uint32_t)dim, (uint32_t)dim, 1 };
+    VkFramebuffer framebuffer;
+    VK_CHECK(vkCreateFramebuffer(device, &fbCI, nullptr, &framebuffer));
+
+    // Pipeline Layout (空的，因为不需要 DescriptorSet，也不需要 PushConstant)
+    VkPipelineLayoutCreateInfo pipelineLayoutCI = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr, 0, nullptr };
+    VkPipelineLayout pipelineLayout;
+    VK_CHECK(vkCreatePipelineLayout(device, &pipelineLayoutCI, nullptr, &pipelineLayout));
+
+    // Shaders
+    auto vertCode = readFile("shaders/brdfvert.spv");
+    auto fragCode = readFile("shaders/brdffrag.spv");
+    VkShaderModule vertModule = createShaderModule(vertCode);
+    VkShaderModule fragModule = createShaderModule(fragCode);
+
+    // Pipeline States
+    VkPipelineInputAssemblyStateCreateInfo inputAssemblyState = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineRasterizationStateCreateInfo rasterizationState = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
+    VkPipelineColorBlendAttachmentState blendAttachmentState{};
+    blendAttachmentState.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo colorBlendState = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &blendAttachmentState };
+    VkPipelineDepthStencilStateCreateInfo depthStencilState = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_FALSE, VK_FALSE };
+    VkViewport viewport = { 0.0f, 0.0f, (float)dim, (float)dim, 0.0f, 1.0f };
+    VkRect2D scissor = { {0, 0}, {(uint32_t)dim, (uint32_t)dim} };
+    VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor };
+    VkPipelineMultisampleStateCreateInfo multisampleState = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT };
+
+    // 【关键】顶点输入为空 (Empty Vertex Input)
+    // 因为我们在 Shader 里用 gl_VertexIndex 生成三角形
+    VkPipelineVertexInputStateCreateInfo vertexInputState = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 0, nullptr, 0, nullptr };
+
+    VkPipelineShaderStageCreateInfo shaderStages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertModule, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragModule, "main" }
+    };
+
+    VkGraphicsPipelineCreateInfo pipelineCI = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 2, shaderStages, &vertexInputState, &inputAssemblyState, nullptr, &viewportState, &rasterizationState, &multisampleState, &depthStencilState, &colorBlendState, nullptr, pipelineLayout, renderPass, 0 };
+    VkPipeline pipeline;
+    VK_CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &pipeline));
+
+    // 3. 渲染
+    VkCommandBuffer cmd = beginSingleTimeCommands();
+
+    VkRenderPassBeginInfo renderPassInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, renderPass, framebuffer, {{0, 0}, {(uint32_t)dim, (uint32_t)dim}}, 1, nullptr };
+    VkClearValue clearVal = { 0.0f, 0.0f, 0.0f, 1.0f };
+    renderPassInfo.pClearValues = &clearVal;
+
+    vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    // 绘制 3 个顶点 (一个三角形)
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cmd);
+
+    endSingleTimeCommands(cmd);
+
+    // 4. 清理
+    vkDestroyFramebuffer(device, framebuffer, nullptr);
+    vkDestroyRenderPass(device, renderPass, nullptr);
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vkDestroyShaderModule(device, vertModule, nullptr);
+    vkDestroyShaderModule(device, fragModule, nullptr);
+
+    std::cout << "BRDF LUT generated!" << std::endl;
+}
+
+void PBRApplication::createSkyboxPipeline(){
+	// 创建天空盒描述符集布局
+    VkDescriptorSetLayoutBinding binding = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+    VkDescriptorSetLayoutCreateInfo layoutInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding };
+    if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &skyboxDescriptorSetLayout) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create skybox descriptor set layout!");
+    }
+
+	// 创建天空盒管线布局
+    VkPushConstantRange pushConstantRange = { VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::mat4) * 2 };
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &skyboxDescriptorSetLayout, 1, &pushConstantRange };
+    if (vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &skyboxPipelineLayout) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create skybox pipeline layout!");
+    }
+
+    auto vertCode = readFile("shaders/skyboxvert.spv");
+    auto fragCode = readFile("shaders/skyboxfrag.spv");
+    VkShaderModule vertModule = createShaderModule(vertCode);
+    VkShaderModule fragModule = createShaderModule(fragCode);
+
+    VkPipelineShaderStageCreateInfo shaderStages[] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertModule, "main" },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragModule, "main" }
+    };
+
+    //
+    auto bindingDescription = Vertex::getBindingDescription();
+    auto attributeDescriptions = Vertex::getAttributeDescriptions();
+    VkPipelineVertexInputStateCreateInfo vertexInputInfo = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 1, &bindingDescription, (uint32_t)attributeDescriptions.size(), attributeDescriptions.data() };
+
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+
+    VkPipelineRasterizationStateCreateInfo rasterizer = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0, 0, 0, 1.0f };
+
+    VkPipelineMultisampleStateCreateInfo multisampling = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, msaaSamples, VK_FALSE, 1.0f, nullptr, VK_FALSE, VK_FALSE }; // 记得用 msaaSamples
+
+    // 【关键】深度测试：LESS_OR_EQUAL
+    VkPipelineDepthStencilStateCreateInfo depthStencil = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0, VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_FALSE, VK_FALSE };
+
+    VkPipelineColorBlendAttachmentState colorBlendAttachment = {
+    VK_FALSE,
+    VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+    VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+    0xF
+    };
+
+    VkPipelineColorBlendStateCreateInfo colorBlending = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &colorBlendAttachment };
+
+    // Dynamic State (Viewport/Scissor)
+    std::vector<VkDynamicState> dynamicStates = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dynamicState = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0, (uint32_t)dynamicStates.size(), dynamicStates.data() };
+
+    VkViewport viewport = {}; // Dynamic
+    VkRect2D scissor = {};    // Dynamic
+    VkPipelineViewportStateCreateInfo viewportState = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor };
+
+    VkGraphicsPipelineCreateInfo pipelineInfo = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, nullptr, 0, 2, shaderStages, &vertexInputInfo, &inputAssembly, nullptr, &viewportState, &rasterizer, &multisampling, &depthStencil, &colorBlending, &dynamicState, skyboxPipelineLayout, renderPass, 0 };
+
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &skyboxPipeline) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create skybox pipeline!");
+    }
+
+    vkDestroyShaderModule(device, vertModule, nullptr);
+    vkDestroyShaderModule(device, fragModule, nullptr);
+}
+
+void PBRApplication::createSkyboxDescriptorSet() {
+    VkDescriptorSetAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptorPool, 1, &skyboxDescriptorSetLayout };
+    if (vkAllocateDescriptorSets(device, &allocInfo, &skyboxDescriptorSet) != VK_SUCCESS) {
+        throw std::runtime_error("failed to allocate skybox descriptor set!");
+    }
+
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfo.imageView = envCubemapImageView; // 之前 convert 生成的
+    imageInfo.sampler = envCubemapSampler;     // 之前 convert 生成的
+
+    VkWriteDescriptorSet descriptorWrite = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, skyboxDescriptorSet, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr };
+
+    vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+}
+
+void PBRApplication::cleanupIBLResources() {
+    vkDeviceWaitIdle(device); // 确保 GPU 不再使用这些资源
+
+    // 销毁所有 IBL 预计算资源
+    // 【注意】这里必须检查句柄是否有效，否则重复调用 cleanupIBLResources 会崩溃
+    // 假设未初始化的句柄是 0 (VK_NULL_HANDLE)
+
+    if (envCubemapImageView) vkDestroyImageView(device, envCubemapImageView, nullptr);
+    if (envCubemapSampler) vkDestroySampler(device, envCubemapSampler, nullptr);
+    if (envCubemapImage) vkDestroyImage(device, envCubemapImage, nullptr);
+    if (envCubemapImageMemory) vkFreeMemory(device, envCubemapImageMemory, nullptr);
+    envCubemapImageView = VK_NULL_HANDLE; envCubemapSampler = VK_NULL_HANDLE; envCubemapImage = VK_NULL_HANDLE; envCubemapImageMemory = VK_NULL_HANDLE;
+
+    if (irradianceCubeImageView) vkDestroyImageView(device, irradianceCubeImageView, nullptr);
+    if (irradianceCubeSampler) vkDestroySampler(device, irradianceCubeSampler, nullptr);
+    if (irradianceCubeImage) vkDestroyImage(device, irradianceCubeImage, nullptr);
+    if (irradianceCubeImageMemory) vkFreeMemory(device, irradianceCubeImageMemory, nullptr);
+    irradianceCubeImageView = VK_NULL_HANDLE; irradianceCubeSampler = VK_NULL_HANDLE; irradianceCubeImage = VK_NULL_HANDLE; irradianceCubeImageMemory = VK_NULL_HANDLE;
+
+    if (prefilterCubeImageView) vkDestroyImageView(device, prefilterCubeImageView, nullptr);
+    if (prefilterCubeSampler) vkDestroySampler(device, prefilterCubeSampler, nullptr);
+    if (prefilterCubeImage) vkDestroyImage(device, prefilterCubeImage, nullptr);
+    if (prefilterCubeImageMemory) vkFreeMemory(device, prefilterCubeImageMemory, nullptr);
+    prefilterCubeImageView = VK_NULL_HANDLE; prefilterCubeSampler = VK_NULL_HANDLE; prefilterCubeImage = VK_NULL_HANDLE; prefilterCubeImageMemory = VK_NULL_HANDLE;
+
+    if (brdfLUTImageView) vkDestroyImageView(device, brdfLUTImageView, nullptr);
+    if (brdfLUTSampler) vkDestroySampler(device, brdfLUTSampler, nullptr);
+    if (brdfLUTImage) vkDestroyImage(device, brdfLUTImage, nullptr);
+    if (brdfLUTImageMemory) vkFreeMemory(device, brdfLUTImageMemory, nullptr);
+    brdfLUTImageView = VK_NULL_HANDLE; brdfLUTSampler = VK_NULL_HANDLE; brdfLUTImage = VK_NULL_HANDLE; brdfLUTImageMemory = VK_NULL_HANDLE;
+
+    // 释放 unique_ptr 拥有的原始 HDR 纹理
+    hdrTexture.reset();
+}
+
+void PBRApplication::setupIBL(const std::string& hdrPath) {
+
+    // 0. 安全清理旧资源
+    cleanupIBLResources();
+    
+    // 1. 加载新的 HDR 纹理
+    hdrTexture = std::make_unique<Texture>(*this, hdrPath);
+
+    // 2. 生成所有 IBL 资产
+    // 这些函数会创建新的 Vulkan 句柄并赋值给成员变量
+    convertHDRToCubemap();
+    generateIrradianceCube();
+    generatePrefilteredCube();
+    generateBRDFLUT();
+    
+    // 3. 更新依赖这些资产的 Descriptor Sets
+    // 必须重建或更新所有依赖 IBL 资源的描述符集
+    createDescriptorSets();     // 更新 PBR 物体描述符 (Binding 6, 7, 8)
+    createSkyboxDescriptorSet(); // 更新 Skybox 描述符
+    
+    std::cout << "IBL setup completed for: " << hdrPath << std::endl;
 }

@@ -27,6 +27,7 @@ layout(binding = 0) uniform UniformBufferObject {
     int useMetallicMap; 
     int useRoughnessMap; 
     int useAoMap;
+
 } ubo;
 
 // 输出到片元着色器

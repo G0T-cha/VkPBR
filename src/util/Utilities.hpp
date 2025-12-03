@@ -42,15 +42,20 @@ namespace std {
     };
 }
 
+struct PointLight {
+    alignas(16) glm::vec4 position;
+    alignas(16) glm::vec4 color;
+};
+
 // Uniform Buffer 对象
 struct UniformBufferObject {
     alignas(16) glm::mat4 model;
     alignas(16) glm::mat4 view;
     alignas(16) glm::mat4 proj;
     alignas(16) glm::vec3 camPos;   // 相机位置 (用于计算视线方向 V)
-    alignas(16) glm::vec3 lightPos; // 光源位置
-    alignas(16) glm::vec3 lightColor; // 光源颜色
     float _pad;
+
+    PointLight lights[4];
 
     alignas(4) float roughness;
     alignas(4) float metallic;
@@ -61,6 +66,8 @@ struct UniformBufferObject {
     alignas(4) int useMetallicMap;
     alignas(4) int useRoughnessMap;
     alignas(4) int useAoMap;
+
+    alignas(4) int useIBLLighting;
 };
 
 // 队列家族索引

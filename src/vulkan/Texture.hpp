@@ -22,6 +22,8 @@ private:
     uint32_t mipLevels;
     int width, height, channels;
 
+    VkFormat imageFormat;
+
     void createTextureImage(const std::string& path);
     void createTextureImageView();
     void createTextureSampler();

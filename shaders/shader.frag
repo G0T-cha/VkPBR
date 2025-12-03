@@ -6,15 +6,20 @@ layout(location = 1) in vec3 inColor;
 layout(location = 2) in vec2 inTexCoord;
 layout(location = 3) in mat3 inTBN;
 
+struct PointLight {
+    vec4 position;
+    vec4 color;
+};
+
 // Uniform Buffer (为了获取相机和光源信息)
 layout(binding = 0) uniform UniformBufferObject {
     mat4 model;
     mat4 view;
     mat4 proj;
     vec3 camPos;
-    vec3 lightPos;
-    vec3 lightColor;
     float _pad;
+
+    PointLight lights[4];
 
     float roughness;
     float metallic;
@@ -25,6 +30,8 @@ layout(binding = 0) uniform UniformBufferObject {
     int useMetallicMap; 
     int useRoughnessMap; 
     int useAoMap;
+
+    int useIBLLighting;
 } ubo;
 
 // --- PBR 材质贴图 (Binding 1~5) ---
@@ -34,6 +41,9 @@ layout(binding = 2) uniform sampler2D normalMap;
 layout(binding = 3) uniform sampler2D metallicMap;
 layout(binding = 4) uniform sampler2D roughnessMap;
 layout(binding = 5) uniform sampler2D aoMap;
+layout(binding = 6) uniform samplerCube irradianceMap;
+layout(binding = 7) uniform samplerCube prefilterMap;
+layout(binding = 8) uniform sampler2D brdfLUT;
 
 layout(location = 0) out vec4 outColor;
 
@@ -80,6 +90,43 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+// 粗糙度的菲涅尔
+vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness)
+{
+    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 calcPointLight(PointLight light, vec3 N, vec3 V, vec3 F0, vec3 albedo, float metallic, float roughness) {
+    // 提取位置和颜色
+    vec3 lightPos = light.position.xyz;
+    vec3 lightColor = light.color.rgb;
+
+    vec3 L = normalize(lightPos - inWorldPos);
+    vec3 H = normalize(V + L);
+    
+    float distance = length(lightPos - inWorldPos);
+    float attenuation = 1.0 / (distance * distance);
+    vec3 radiance = lightColor * attenuation;
+
+    // Cook-Torrance BRDF
+    float NDF = DistributionGGX(N, H, roughness);
+    float G   = GeometrySmith(N, V, L, roughness);      
+    vec3 F    = fresnelSchlick(max(dot(H, V), 0.0), F0);
+
+    vec3 numerator    = NDF * G * F;
+    float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
+    vec3 specular = numerator / denominator;
+
+    vec3 kS = F;
+    vec3 kD = vec3(1.0) - kS;
+    kD *= 1.0 - metallic;
+
+    float NdotL = max(dot(N, L), 0.0);
+    
+    // 返回该光源贡献的 Radiance (Lo)
+    return (kD * albedo / PI + specular) * radiance * NdotL;
+}
+
 void main() {
     // 1. Albedo (基础颜色)
     vec4 albedoSample = texture(albedoMap, inTexCoord);
@@ -95,6 +142,8 @@ void main() {
     // 如果开关打开，采样 binding=4；否则用 ubo.roughness
     float roughnessSample = texture(roughnessMap, inTexCoord).r;
     float roughness = (ubo.useRoughnessMap == 1) ? roughnessSample : ubo.roughness;
+    roughness = max(roughness, 0.05);
+
 
     // 4. AO (环境光遮蔽)
     float aoSample = texture(aoMap, inTexCoord).r;
@@ -121,37 +170,46 @@ void main() {
     // --- 光照计算 (目前仅计算 1 个点光源) ---
     vec3 Lo = vec3(0.0);
 
-    // 计算光照方向 L 和 半程向量 H
-    vec3 L = normalize(ubo.lightPos - inWorldPos);
-    vec3 H = normalize(V + L);
-    
-    // 光源衰减
-    float distance = length(ubo.lightPos - inWorldPos);
-    float attenuation = 1.0 / (distance * distance);
-    vec3 radiance = ubo.lightColor * attenuation;
+    for(int i = 0; i < 4; ++i) {
+        Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
+    }
 
-    // Cook-Torrance BRDF
-    float NDF = DistributionGGX(N, H, roughness);   
-    float G   = GeometrySmith(N, V, L, roughness);      
-    vec3 F    = fresnelSchlick(max(dot(H, V), 0.0), F0);
-       
-    vec3 numerator    = NDF * G * F; 
-    float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001; // +0.0001 防止除零
-    vec3 specular = numerator / denominator;
-    
-    // 能量守恒：漫反射 + 镜面反射 = 1.0
-    vec3 kS = F;
-    vec3 kD = vec3(1.0) - kS;
-    kD *= 1.0 - metallic;	  
+    vec3 ambient = vec3(0.0);
 
-    // Lambert 漫反射
-    float NdotL = max(dot(N, L), 0.0);        
-    Lo += (kD * albedo / PI + specular) * radiance * NdotL;
+    if (ubo.useIBLLighting == 1) {
+        // 基础向量
+        vec3 R = reflect(-V, N); 
+        float NdotV = max(dot(N, V), 0.0);
 
-    // --- 环境光 (Ambient) ---
-    // 这里简单给个常数，真正的 PBR 需要 IBL (Image Based Lighting)
-    vec3 ambient = vec3(0.03) * albedo * ao;
+        R.y *= -1.0;
+
+        // 2. 计算环境光菲涅尔 (kS)
+        vec3 F = fresnelSchlickRoughness(NdotV, F0, roughness);
     
+        // 3. 计算漫反射系数 (kD)
+        vec3 kS = F;
+        vec3 kD = 1.0 - kS;
+        kD *= 1.0 - metallic;
+    
+        // 4. --- Diffuse IBL (漫反射部分) ---
+        vec3 irradiance = texture(irradianceMap, N).rgb;
+        vec3 diffuse    = irradiance * albedo;
+    
+        // 5. --- Specular IBL (镜面反射部分) --- 【新增核心逻辑】
+        const float MAX_REFLECTION_LOD = 4.0; // 根据生成时的 Mip 层级设定 (512x512 = 9层，这里取大概值或精确值)
+        // 5.1 根据粗糙度采样预过滤环境图 (粗糙度越高，采样的 Mip 级别越高/越糊)
+        vec3 prefilteredColor = textureLod(prefilterMap, R, roughness * MAX_REFLECTION_LOD).rgb;
+    
+        // 5.2 采样 BRDF LUT (查找 Scale 和 Bias)
+        vec2 brdf  = texture(brdfLUT, vec2(NdotV, roughness)).rg;
+    
+        // 5.3 组合镜面反射环境光
+        vec3 specular = prefilteredColor * (F * brdf.x + brdf.y);
+
+        // 6. 合并环境光 (应用 AO)
+        ambient = (kD * diffuse + specular) * ao;
+    }
+
     vec3 color = ambient + Lo;
 
     // --- HDR 色调映射 (Reinhard) ---
