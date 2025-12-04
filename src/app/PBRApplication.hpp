@@ -31,14 +31,14 @@ public:
         {1.0f, 1.0f, 1.0f}
     };
     glm::vec4 pointLightPositions[4]{};
-    bool pointLightOn[4] = { false, false, false, true };
+    bool pointLightOn[4] = { true, false, false, false };
 
     bool useAlbedoMap = true;
     bool useNormalMap = false;
     bool useMetallicMap = false;
     bool useRoughnessMap = false;
     bool useAoMap = false;
-    bool autoRotate = true; 
+    bool autoRotate = false; 
     bool showSkybox = false;
     bool useIBLLighting = true;
 
@@ -159,29 +159,29 @@ private:
 
     void createCube();
 
-    VkImage envCubemapImage;
-    VkDeviceMemory envCubemapImageMemory;
-    VkImageView envCubemapImageView;
-    VkSampler envCubemapSampler;
+    VkImage envCubemapImage = VK_NULL_HANDLE;
+    VkDeviceMemory envCubemapImageMemory = VK_NULL_HANDLE;
+    VkImageView envCubemapImageView = VK_NULL_HANDLE;
+    VkSampler envCubemapSampler = VK_NULL_HANDLE;
 
-    VkImage irradianceCubeImage;
-    VkDeviceMemory irradianceCubeImageMemory;
-    VkImageView irradianceCubeImageView;
-    VkSampler irradianceCubeSampler;
+    VkImage irradianceCubeImage = VK_NULL_HANDLE;
+    VkDeviceMemory irradianceCubeImageMemory = VK_NULL_HANDLE;
+    VkImageView irradianceCubeImageView = VK_NULL_HANDLE;
+    VkSampler irradianceCubeSampler = VK_NULL_HANDLE;
 
     void generateIrradianceCube();
 
-    VkImage prefilterCubeImage;
-    VkDeviceMemory prefilterCubeImageMemory;
-    VkImageView prefilterCubeImageView;
-    VkSampler prefilterCubeSampler;
+    VkImage prefilterCubeImage = VK_NULL_HANDLE;
+    VkDeviceMemory prefilterCubeImageMemory = VK_NULL_HANDLE;
+    VkImageView prefilterCubeImageView = VK_NULL_HANDLE;
+    VkSampler prefilterCubeSampler = VK_NULL_HANDLE;
 
     void generatePrefilteredCube();
 
-    VkImage brdfLUTImage;
-    VkDeviceMemory brdfLUTImageMemory;
-    VkImageView brdfLUTImageView;
-    VkSampler brdfLUTSampler;
+    VkImage brdfLUTImage = VK_NULL_HANDLE;
+    VkDeviceMemory brdfLUTImageMemory = VK_NULL_HANDLE;
+    VkImageView brdfLUTImageView = VK_NULL_HANDLE;
+    VkSampler brdfLUTSampler = VK_NULL_HANDLE;
 
     void generateBRDFLUT();
 
@@ -198,4 +198,45 @@ private:
 
     void setupIBL(const std::string& hdrPath);
     void cleanupIBLResources();
+
+    VkImage pointShadowImage;        // 存储线性距离 (Color Attachment)
+    VkDeviceMemory pointShadowImageMemory;
+    VkImageView pointShadowImageView; // 用于 Shader 采样 (SRV)
+    VkSampler pointShadowSampler;
+
+    VkImage pointShadowDepthImage;   // 深度缓冲 (Depth Attachment)
+    VkDeviceMemory pointShadowDepthImageMemory;
+    VkImageView pointShadowDepthImageView; // 作为 Framebuffer 的深度附件
+
+    const uint32_t POINT_SHADOW_DIM = 1024; // 分辨率
+
+    void createPointShadowResources();
+
+    VkRenderPass pointShadowRenderPass;
+    VkFramebuffer pointShadowFramebuffer; // 一个 Framebuffer 包含 6 层
+
+    VkDescriptorSetLayout pointShadowDescriptorSetLayout; // 对应 Geometry Shader 的 UBO
+    VkPipelineLayout pointShadowPipelineLayout;
+    VkPipeline pointShadowPipeline;
+
+    // 初始化函数
+    void createPointShadowRenderPass();
+    void createPointShadowFramebuffer();
+    void createPointShadowPipeline();
+
+    // --- 阴影数据资源 ---
+    std::vector<VkBuffer> pointShadowUniformBuffers;
+    std::vector<VkDeviceMemory> pointShadowUniformBuffersMemory;
+    std::vector<void*> pointShadowUniformBuffersMapped;
+
+    VkDescriptorPool pointShadowDescriptorPool; // 建议单独创建一个池，避免干扰主流程
+    std::vector<VkDescriptorSet> pointShadowDescriptorSets;
+
+    // 初始化函数
+    void createPointShadowUniformBuffers();
+    void createPointShadowDescriptorPool();
+    void createPointShadowDescriptorSets();
+
+    // 更新函数 (每帧调用)
+    void updatePointShadowUniformBuffer(uint32_t currentImage);
 };

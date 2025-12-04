@@ -7,16 +7,22 @@ layout(location = 2) in vec2 inTexCoord;
 layout(location = 3) in vec3 inNormal;
 layout(location = 4) in vec3 inTangent;
 
+struct PointLight {
+    vec4 position;
+    vec4 color;
+};
+
 // Uniform Buffer (对应 C++ UniformBufferObject)
 layout(binding = 0) uniform UniformBufferObject {
     mat4 model;
     mat4 view;
     mat4 proj;
     vec3 camPos;
-    vec3 lightPos;
-    vec3 lightColor;
-
+    //vec3 lightPos;
+    //vec3 lightColor;
     float _pad;
+
+    PointLight lights[4];
 
     float roughness;     // 即使不用，也要写上
     float metallic;

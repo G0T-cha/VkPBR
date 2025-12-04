@@ -70,6 +70,11 @@ struct UniformBufferObject {
     alignas(4) int useIBLLighting;
 };
 
+struct ShadowUniforms {
+    glm::mat4 shadowMatrices[6]; // 6 个面的 VP 矩阵
+    glm::vec4 lightPos;          // .xyz = 光源位置, .w = 远平面距离 (far plane)
+};
+
 // 队列家族索引
 struct QueueFamilyIndices {
     std::optional<uint32_t> graphicsFamily;

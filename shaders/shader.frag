@@ -44,6 +44,9 @@ layout(binding = 5) uniform sampler2D aoMap;
 layout(binding = 6) uniform samplerCube irradianceMap;
 layout(binding = 7) uniform samplerCube prefilterMap;
 layout(binding = 8) uniform sampler2D brdfLUT;
+layout(binding = 9) uniform samplerCube shadowMap;
+
+const float FAR_PLANE = 25.0;
 
 layout(location = 0) out vec4 outColor;
 
@@ -127,6 +130,32 @@ vec3 calcPointLight(PointLight light, vec3 N, vec3 V, vec3 F0, vec3 albedo, floa
     return (kD * albedo / PI + specular) * radiance * NdotL;
 }
 
+float ShadowCalculation(vec3 fragPos, vec3 lightPos)
+{
+    // 1. 获取从光源指向片元的向量
+    vec3 fragToLight = fragPos - lightPos;
+    
+    // 2. 获取当前片元的线性距离
+    float currentDepth = length(fragToLight);
+    
+    // 3. 采样 Shadow Map (Cubemap)
+    // 注意：我们在生成 Shadow Map 时存的是归一化距离 (dist / FAR_PLANE)
+    // 所以采样出来的也是 [0, 1] 范围
+    float closestDepth = texture(shadowMap, fragToLight).r;
+    
+    // 4. 将采样值还原为世界距离
+    closestDepth *= FAR_PLANE;
+    
+    // 5. 加上一个 Bias 防止阴影粉刺
+    float bias = 0.05; 
+    float shadow = (currentDepth - bias) > closestDepth ? 1.0 : 0.0;
+    
+    // 6. 简单的 PCF (可选，为了演示先不做复杂采样)
+    // 这里如果看起来边缘太硬，可以后续加 PCF
+    
+    return shadow;
+}
+
 void main() {
     // 1. Albedo (基础颜色)
     vec4 albedoSample = texture(albedoMap, inTexCoord);
@@ -170,8 +199,19 @@ void main() {
     // --- 光照计算 (目前仅计算 1 个点光源) ---
     vec3 Lo = vec3(0.0);
 
+    float shadow = ShadowCalculation(inWorldPos, ubo.lights[0].position.xyz);
+
+
     for(int i = 0; i < 4; ++i) {
-        Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
+        vec3 L = normalize(ubo.lights[i].position.xyz - inWorldPos);
+        if (i == 0) {
+            Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness) * (1.0 - shadow);
+        } else {
+            // 其他光源暂时不产生阴影
+            Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
+        }
+        
+        // Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
     }
 
     vec3 ambient = vec3(0.0);
