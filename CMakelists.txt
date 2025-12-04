@@ -40,6 +40,8 @@ include_directories(
 
     "D:/Environment/Microsoft Visual Studio/Libraries/tinyobjloader-release"
 
+    "D:/Environment/Microsoft Visual Studio/Libraries/tinygltf-release"
+
 )
 
 

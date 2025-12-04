@@ -14,7 +14,7 @@ struct PointLight {
 
 // Uniform Buffer (对应 C++ UniformBufferObject)
 layout(binding = 0) uniform UniformBufferObject {
-    mat4 model;
+    //mat4 model;
     mat4 view;
     mat4 proj;
     vec3 camPos;
@@ -36,6 +36,10 @@ layout(binding = 0) uniform UniformBufferObject {
 
 } ubo;
 
+layout(push_constant) uniform PushConsts {
+    mat4 model;
+} pushConsts;
+
 // 输出到片元着色器
 layout(location = 0) out vec3 outWorldPos;
 layout(location = 1) out vec3 outColor;
@@ -44,7 +48,7 @@ layout(location = 3) out mat3 outTBN; // 切线空间矩阵
 
 void main() {
     // 计算世界坐标
-    vec4 worldPos = ubo.model * vec4(inPosition, 1.0);
+    vec4 worldPos = pushConsts.model * vec4(inPosition, 1.0);
     outWorldPos = worldPos.xyz;
     
     // 传递颜色和纹理坐标
@@ -54,8 +58,8 @@ void main() {
     // --- 计算 TBN 矩阵 ---
     // 1. 将法线和切线变换到世界空间 (注意使用法线矩阵来处理非均匀缩放)
     //    这里简单起见使用 model 矩阵，如果只有旋转/平移是没问题的
-    vec3 T = normalize(vec3(ubo.model * vec4(inTangent, 0.0)));
-    vec3 N = normalize(vec3(ubo.model * vec4(inNormal, 0.0)));
+    vec3 T = normalize(vec3(pushConsts.model * vec4(inTangent, 0.0)));
+    vec3 N = normalize(vec3(pushConsts.model * vec4(inNormal, 0.0)));
     
     // 2. 使用 Gram-Schmidt 正交化重新正交化 T (修正 T 与 N 不垂直的情况)
     T = normalize(T - dot(T, N) * N);

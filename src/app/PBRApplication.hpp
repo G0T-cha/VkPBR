@@ -7,10 +7,71 @@
 #include <string>
 #include <filesystem>
 #include <memory>
+#include "tiny_gltf.h"
+
 
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_glfw.h"
 #include "imgui/imgui_impl_vulkan.h"
+
+struct Node;
+
+struct PBRMaterial {
+    std::string name;
+
+    // 参数因子 (Factors)
+    glm::vec4 baseColorFactor = glm::vec4(1.0f);
+    float metallicFactor = 1.0f;
+    float roughnessFactor = 1.0f;
+
+    // 纹理指针 (不拥有资源，仅引用)
+    Texture* baseColorTexture = nullptr;
+    Texture* metallicRoughnessTexture = nullptr; // B=Metallic, G=Roughness
+    Texture* normalTexture = nullptr;
+    Texture* occlusionTexture = nullptr;
+    Texture* emissiveTexture = nullptr;
+
+    // 对应的描述符集 (每帧一个，用于绑定到 Shader)
+    // 注意：需要根据你的 MAX_FRAMES_IN_FLIGHT 调整，这里简化为一个成员，实际可能需要 std::vector
+    std::vector<VkDescriptorSet> descriptorSets;
+};
+
+// 2. 图元 (Primitive): 渲染的最小单元
+// 它记录了 drawIndexed 需要的参数
+struct Primitive {
+    uint32_t firstIndex;
+    uint32_t indexCount;
+    int32_t materialIndex; // 指向全局 materials 数组的索引
+};
+
+// 3. 网格 (Mesh): 包含一个或多个图元
+struct Mesh {
+    std::vector<Primitive> primitives;
+    std::string name;
+};
+
+// 4. 节点 (Node): 场景层级结构
+struct Node {
+    Node* parent = nullptr;
+    std::vector<Node*> children;
+
+    glm::mat4 matrix = glm::mat4(1.0f); // 局部变换矩阵 (Local Transform)
+    Mesh* mesh = nullptr;               // 该节点引用的网格 (可为空)
+
+    std::string name;
+    int32_t index; // 在 glTF nodes 数组中的索引
+
+    // 辅助函数：获取该节点的全局变换矩阵 (递归累乘父节点矩阵)
+    glm::mat4 getGlobalMatrix() {
+        glm::mat4 m = matrix;
+        Node* p = parent;
+        while (p) {
+            m = p->matrix * m;
+            p = p->parent;
+        }
+        return m;
+    }
+};
 
 class PBRApplication : public VulkanBase {
 public:
@@ -239,4 +300,19 @@ private:
 
     // 更新函数 (每帧调用)
     void updatePointShadowUniformBuffer(uint32_t currentImage);
+
+    std::vector<std::unique_ptr<Texture>> loadedTextures;
+
+    // 2. 所有材质
+    std::vector<PBRMaterial> materials;
+
+    // 3. 场景节点 (根节点列表)
+    std::vector<Node*> nodes;
+
+    // 4. 线性节点列表 (方便释放内存)
+    std::vector<Node*> linearNodes;
+
+    void loadNode(const tinygltf::Node& inputNode, const tinygltf::Model& inputModel, Node* parentNode, std::vector<uint32_t>& indexBuffer, std::vector<Vertex>& vertexBuffer);
+    void loadGLTFFile(std::string filename);
+    void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials);
 };

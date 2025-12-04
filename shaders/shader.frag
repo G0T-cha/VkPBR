@@ -13,7 +13,7 @@ struct PointLight {
 
 // Uniform Buffer (为了获取相机和光源信息)
 layout(binding = 0) uniform UniformBufferObject {
-    mat4 model;
+    //mat4 model;
     mat4 view;
     mat4 proj;
     vec3 camPos;

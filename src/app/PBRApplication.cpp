@@ -1,6 +1,10 @@
+#define TINYGLTF_IMPLEMENTATION
+#define TINYGLTF_NO_STB_IMAGE_WRITE// 同上
+
 #include "app/PBRApplication.hpp"
-#include <stb_image.h>
 #include <tiny_obj_loader.h>
+
+#include <glm/gtc/type_ptr.hpp>
 
 #include <iostream>
 #include <chrono>
@@ -61,7 +65,9 @@ void PBRApplication::initVulkan() {
 
     // 纹理与模型
     // textureObj = std::make_unique<Texture>(*this, TEXTURE_PATH);
-    loadModel();
+    // loadModel();
+    loadGLTFFile("models/future_car/scene.gltf");
+
     scanTexturesDirectory();
     dummyTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
     albedoTexture = std::make_unique<Texture>(*this, TEXTURE_PATH);
@@ -386,7 +392,7 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
     modelMatrix = glm::rotate(modelMatrix, glm::radians(225.0f), glm::vec3(0.0f, 1.0f, 0.0f));
     modelMatrix = glm::rotate(modelMatrix, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
 
-    ubo.model = modelMatrix;
+    //ubo.model = modelMatrix;
 
     // View 矩阵：从 Camera 类获取！
     // 这行代码让你的 WASD 和 鼠标操作生效
@@ -751,11 +757,19 @@ void PBRApplication::createGraphicsPipeline() {
     dynamicState.dynamicStateCount = static_cast<uint32_t>(dynamicStates.size());
     dynamicState.pDynamicStates = dynamicStates.data();
 
+    VkPushConstantRange pushConstantRange{};
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT; // 在顶点着色器中使用
+    pushConstantRange.offset = 0;
+    pushConstantRange.size = sizeof(glm::mat4); // 大小为一个 4x4 矩阵
+
     // 管线布局 (绑定 Descriptor Set Layout)
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutInfo.setLayoutCount = 1;
     pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout;
+
+    pipelineLayoutInfo.pushConstantRangeCount = 1;
+    pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
 
     if (vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout) != VK_SUCCESS) {
         throw std::runtime_error("failed to create pipeline layout!");
@@ -1315,8 +1329,13 @@ void PBRApplication::drawFrame() {
 // 屏幕涂黑，绑定管线，设置视口和裁剪矩形，绑定顶点和索引缓冲区，绑定描述符集，绘制索引
 void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex) {
     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkBeginCommandBuffer(commandBuffer, &beginInfo);
+    if (vkBeginCommandBuffer(commandBuffer, &beginInfo) != VK_SUCCESS) {
+        throw std::runtime_error("failed to begin recording command buffer!");
+    }
 
+    // ========================================================================
+    // 1. Shadow Map Pass (渲染阴影深度)
+    // ========================================================================
     {
         VkRenderPassBeginInfo shadowPassInfo{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
         shadowPassInfo.renderPass = pointShadowRenderPass;
@@ -1337,11 +1356,12 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
         // 绑定阴影管线
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pointShadowPipeline);
 
+        // 【关键修复 1】必须设置 Viewport 和 Scissor
         VkViewport viewport{};
         viewport.x = 0.0f;
         viewport.y = 0.0f;
-        viewport.width = (float)POINT_SHADOW_DIM;  // 使用阴影图的分辨率
-        viewport.height = (float)POINT_SHADOW_DIM; // 使用阴影图的分辨率
+        viewport.width = (float)POINT_SHADOW_DIM;
+        viewport.height = (float)POINT_SHADOW_DIM;
         viewport.minDepth = 0.0f;
         viewport.maxDepth = 1.0f;
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
@@ -1351,86 +1371,116 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
         scissor.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM };
         vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-        // 绑定阴影描述符集 (Set 0: UBO - 6 Matrices)
+        // 绑定阴影全局描述符集 (Set 0: UBO - 6 Matrices)
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             pointShadowPipelineLayout, 0, 1, &pointShadowDescriptorSets[currentFrame], 0, nullptr);
 
-        // 绑定顶点缓冲 (复用场景的 Vertex Buffer)
+        // 绑定顶点缓冲 (全局的大 Buffer)
         VkBuffer vertexBuffers[] = { vertexBuffer };
         VkDeviceSize offsets[] = { 0 };
         vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
         vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
-        // Push Constant: 传递模型矩阵 (这里演示画 Viking Room)
-        // 注意：必须与 updateUniformBuffer 中的模型矩阵逻辑一致！
-        glm::mat4 modelMatrix = glm::mat4(1.0f);
-        modelMatrix = glm::rotate(modelMatrix, glm::radians(225.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        modelMatrix = glm::rotate(modelMatrix, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+        // 【关键修复 2】遍历节点树进行递归绘制阴影
+        glm::mat4 rootTransform = glm::mat4(1.0f);
 
-        vkCmdPushConstants(commandBuffer, pointShadowPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::mat4), &modelMatrix);
+        // 如果你的模型（如 Viking Room）需要旋转，请在这里对 rootTransform 操作
+        // rootTransform = glm::rotate(rootTransform, glm::radians(225.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        // rootTransform = glm::rotate(rootTransform, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
 
-        // 绘制场景
-        vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
+        for (Node* node : nodes) {
+            // 参数: layout=pointShadowPipelineLayout, bindMaterials=false
+            drawNode(commandBuffer, node, rootTransform, pointShadowPipelineLayout, false);
+        }
 
         vkCmdEndRenderPass(commandBuffer);
     }
 
-    VkRenderPassBeginInfo renderPassInfo{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
-    renderPassInfo.renderPass = renderPass;
-    renderPassInfo.framebuffer = swapChainObj->swapChainFramebuffers[imageIndex];
-    renderPassInfo.renderArea.offset = { 0, 0 };
-    renderPassInfo.renderArea.extent = swapChainObj->swapChainExtent;
-    std::array<VkClearValue, 2> clearValues{};
-    clearValues[0].color = { {0.0f, 0.0f, 0.0f, 1.0f} };
-    clearValues[1].depthStencil = { 1.0f, 0 };
-    renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues.size());
-    renderPassInfo.pClearValues = clearValues.data();
-    vkCmdBeginRenderPass(commandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
-    VkViewport viewport{};
-    viewport.x = 0.0f;
-    viewport.y = 0.0f;
-    viewport.width = (float)swapChainObj->swapChainExtent.width;
-    viewport.height = (float)swapChainObj->swapChainExtent.height;
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-    VkRect2D scissor{};
-    scissor.offset = { 0, 0 };
-    scissor.extent = swapChainObj->swapChainExtent;
-    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-    VkBuffer vertexBuffers[] = { vertexBuffer };
-    VkDeviceSize offsets[] = { 0 };
-    vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
-    vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
-    vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices.size()), 1, 0, 0, 0);
-    
-    // 绘制天空盒
-    if (showSkybox) {
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipeline);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipelineLayout, 0, 1, &skyboxDescriptorSet, 0, nullptr);
-        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &cubeVertexBuffer, offsets);
-        vkCmdBindIndexBuffer(commandBuffer, cubeIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
-        // Push Constants (View & Proj)
-        struct {
-            glm::mat4 view;
-            glm::mat4 proj;
-        } pushBlock;
-        pushBlock.view = camera.GetViewMatrix();
-        pushBlock.proj = glm::perspective(glm::radians(camera.Zoom), swapChainObj->swapChainExtent.width / (float)swapChainObj->swapChainExtent.height, 0.1f, 100.0f);
-        pushBlock.proj[1][1] *= -1;
-        vkCmdPushConstants(commandBuffer, skyboxPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushBlock), &pushBlock);
-        // 绘制 Cube (36 个顶点)
-        vkCmdDrawIndexed(commandBuffer, 36, 1, 0, 0, 0);
+    // ========================================================================
+    // 2. Main Render Pass (主场景渲染)
+    // ========================================================================
+    {
+        VkRenderPassBeginInfo renderPassInfo{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        renderPassInfo.renderPass = renderPass;
+        renderPassInfo.framebuffer = swapChainObj->swapChainFramebuffers[imageIndex];
+        renderPassInfo.renderArea.offset = { 0, 0 };
+        renderPassInfo.renderArea.extent = swapChainObj->swapChainExtent;
+
+        std::array<VkClearValue, 2> clearValues{};
+        clearValues[0].color = { {0.0f, 0.0f, 0.0f, 1.0f} };
+        clearValues[1].depthStencil = { 1.0f, 0 };
+        renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues.size());
+        renderPassInfo.pClearValues = clearValues.data();
+
+        vkCmdBeginRenderPass(commandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
+
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
+
+        // 设置主窗口 Viewport 和 Scissor
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = (float)swapChainObj->swapChainExtent.width;
+        viewport.height = (float)swapChainObj->swapChainExtent.height;
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+
+        VkRect2D scissor{};
+        scissor.offset = { 0, 0 };
+        scissor.extent = swapChainObj->swapChainExtent;
+        vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+
+        // 绑定顶点和索引缓冲
+        VkBuffer vertexBuffers[] = { vertexBuffer };
+        VkDeviceSize offsets[] = { 0 };
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
+        vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+
+        // 绑定全局 UBO (Set 0: Camera, Lights...)
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+            pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
+
+        // 【关键修复 3】遍历节点树进行递归绘制主场景
+        glm::mat4 rootTransform = glm::mat4(1.0f);
+        // 如果上面阴影部分旋转了，这里也要保持一致
+        // rootTransform = glm::rotate(rootTransform, glm::radians(225.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+        // rootTransform = glm::rotate(rootTransform, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+
+        for (Node* node : nodes) {
+            // 参数: layout=pipelineLayout, bindMaterials=true (绑定纹理)
+            drawNode(commandBuffer, node, rootTransform, pipelineLayout, true);
+        }
+
+        // 绘制天空盒
+        if (showSkybox) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipeline);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipelineLayout, 0, 1, &skyboxDescriptorSet, 0, nullptr);
+            vkCmdBindVertexBuffers(commandBuffer, 0, 1, &cubeVertexBuffer, offsets);
+            vkCmdBindIndexBuffer(commandBuffer, cubeIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
+
+            struct {
+                glm::mat4 view;
+                glm::mat4 proj;
+            } pushBlock;
+            pushBlock.view = camera.GetViewMatrix();
+            pushBlock.proj = glm::perspective(glm::radians(camera.Zoom), swapChainObj->swapChainExtent.width / (float)swapChainObj->swapChainExtent.height, 0.1f, 100.0f);
+            pushBlock.proj[1][1] *= -1;
+
+            vkCmdPushConstants(commandBuffer, skyboxPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pushBlock), &pushBlock);
+            vkCmdDrawIndexed(commandBuffer, 36, 1, 0, 0, 0);
+        }
+
+        // 绘制 UI (必须在 EndRenderPass 之前)
+        drawImGui();
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
+
+        vkCmdEndRenderPass(commandBuffer);
     }
 
-
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
-
-    vkCmdEndRenderPass(commandBuffer);
-
-    if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) throw std::runtime_error("failed to record command buffer!");
+    if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
+        throw std::runtime_error("failed to record command buffer!");
+    }
 }
 
 void PBRApplication::createSyncObjects() {
@@ -3183,4 +3233,215 @@ void PBRApplication::updatePointShadowUniformBuffer(uint32_t currentImage) {
 
     // 5. 拷贝到显存
     memcpy(pointShadowUniformBuffersMapped[currentImage], &ubo, sizeof(ubo));
+}
+
+void PBRApplication::loadNode(const tinygltf::Node& inputNode, const tinygltf::Model& inputModel, Node* parentNode, std::vector<uint32_t>& indexBuffer, std::vector<Vertex>& vertexBuffer) {
+    Node* node = new Node{};
+    node->parent = parentNode;
+    node->matrix = glm::mat4(1.0f);
+    node->name = inputNode.name;
+
+    // 1. 获取节点的局部变换矩阵 (Matrix 或 T/R/S)
+    if (inputNode.matrix.size() == 16) {
+        node->matrix = glm::make_mat4(inputNode.matrix.data());
+    }
+    else {
+        // 如果没有直接提供 matrix，则由 T/R/S 组合
+        glm::vec3 translation = glm::vec3(0.0f);
+        glm::quat rotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        glm::vec3 scale = glm::vec3(1.0f);
+
+        if (inputNode.translation.size() == 3)
+            translation = glm::make_vec3(inputNode.translation.data());
+        if (inputNode.rotation.size() == 4)
+            rotation = glm::make_quat(inputNode.rotation.data());
+        if (inputNode.scale.size() == 3)
+            scale = glm::make_vec3(inputNode.scale.data());
+
+        node->matrix = glm::translate(glm::mat4(1.0f), translation) * glm::mat4(rotation) * glm::scale(glm::mat4(1.0f), scale);
+    }
+
+    // 2. 处理该节点的 Mesh (如果有)
+    if (inputNode.mesh > -1) {
+        const tinygltf::Mesh& gltfMesh = inputModel.meshes[inputNode.mesh];
+        node->mesh = new Mesh{};
+        node->mesh->name = gltfMesh.name;
+
+        // 遍历 Mesh 的所有 Primitives (子网格)
+        for (size_t i = 0; i < gltfMesh.primitives.size(); i++) {
+            const tinygltf::Primitive& gltfPrim = gltfMesh.primitives[i];
+
+            // 我们只支持三角形列表
+            if (gltfPrim.mode != TINYGLTF_MODE_TRIANGLES) continue;
+
+            Primitive newPrim{};
+            newPrim.firstIndex = static_cast<uint32_t>(indexBuffer.size());
+            newPrim.materialIndex = gltfPrim.material; // 记录材质索引，稍后处理
+
+            // --- 读取索引数据 (Indices) ---
+            {
+                const tinygltf::Accessor& accessor = inputModel.accessors[gltfPrim.indices];
+                const tinygltf::BufferView& bufferView = inputModel.bufferViews[accessor.bufferView];
+                const tinygltf::Buffer& buffer = inputModel.buffers[bufferView.buffer];
+
+                newPrim.indexCount = static_cast<uint32_t>(accessor.count);
+                const void* dataPtr = &(buffer.data[accessor.byteOffset + bufferView.byteOffset]);
+
+                // glTF 索引可能是 u16 或 u32，我们需要统一转为 u32
+                switch (accessor.componentType) {
+                case TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT: {
+                    const uint32_t* buf = static_cast<const uint32_t*>(dataPtr);
+                    for (size_t index = 0; index < accessor.count; index++) {
+                        indexBuffer.push_back(buf[index] + static_cast<uint32_t>(vertexBuffer.size()));
+                    }
+                    break;
+                }
+                case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT: {
+                    const uint16_t* buf = static_cast<const uint16_t*>(dataPtr);
+                    for (size_t index = 0; index < accessor.count; index++) {
+                        indexBuffer.push_back(buf[index] + static_cast<uint32_t>(vertexBuffer.size()));
+                    }
+                    break;
+                }
+                                                           // 还可以处理 UNSIGNED_BYTE ...
+                }
+            }
+
+            // --- 读取顶点属性 (Attributes) ---
+            // 为了简单，我们假设 POSITION, NORMAL, TEXCOORD_0 都存在
+            const float* positionBuffer = nullptr;
+            const float* normalBuffer = nullptr;
+            const float* texCoordsBuffer = nullptr;
+            const float* tangentBuffer = nullptr;
+            size_t vertexCount = 0;
+
+            // 获取各属性的数据指针
+            if (gltfPrim.attributes.find("POSITION") != gltfPrim.attributes.end()) {
+                const tinygltf::Accessor& accessor = inputModel.accessors[gltfPrim.attributes.find("POSITION")->second];
+                const tinygltf::BufferView& view = inputModel.bufferViews[accessor.bufferView];
+                positionBuffer = reinterpret_cast<const float*>(&(inputModel.buffers[view.buffer].data[accessor.byteOffset + view.byteOffset]));
+                vertexCount = accessor.count;
+            }
+            if (gltfPrim.attributes.find("NORMAL") != gltfPrim.attributes.end()) {
+                const tinygltf::Accessor& accessor = inputModel.accessors[gltfPrim.attributes.find("NORMAL")->second];
+                const tinygltf::BufferView& view = inputModel.bufferViews[accessor.bufferView];
+                normalBuffer = reinterpret_cast<const float*>(&(inputModel.buffers[view.buffer].data[accessor.byteOffset + view.byteOffset]));
+            }
+            if (gltfPrim.attributes.find("TEXCOORD_0") != gltfPrim.attributes.end()) {
+                const tinygltf::Accessor& accessor = inputModel.accessors[gltfPrim.attributes.find("TEXCOORD_0")->second];
+                const tinygltf::BufferView& view = inputModel.bufferViews[accessor.bufferView];
+                texCoordsBuffer = reinterpret_cast<const float*>(&(inputModel.buffers[view.buffer].data[accessor.byteOffset + view.byteOffset]));
+            }
+            if (gltfPrim.attributes.find("TANGENT") != gltfPrim.attributes.end()) {
+                const tinygltf::Accessor& accessor = inputModel.accessors[gltfPrim.attributes.find("TANGENT")->second];
+                const tinygltf::BufferView& view = inputModel.bufferViews[accessor.bufferView];
+                tangentBuffer = reinterpret_cast<const float*>(&(inputModel.buffers[view.buffer].data[accessor.byteOffset + view.byteOffset]));
+            }
+
+            // 组装 Vertex 并添加到全局 buffer
+            for (size_t v = 0; v < vertexCount; v++) {
+                Vertex vert{};
+                vert.pos = glm::make_vec3(&positionBuffer[v * 3]);
+                vert.normal = normalBuffer ? glm::normalize(glm::vec3(normalBuffer[v * 3], normalBuffer[v * 3 + 1], normalBuffer[v * 3 + 2])) : glm::vec3(0.0f);
+                vert.texCoord = texCoordsBuffer ? glm::make_vec2(&texCoordsBuffer[v * 2]) : glm::vec2(0.0f);
+                // 这里不做 Y-flip，因为 tinygltf 读出来的 UV 通常符合 Vulkan 坐标系 (左上角原点)
+                // 如果发现贴图反了，可以在这里用 1.0 - uv.y
+
+                vert.color = glm::vec3(1.0f); // 默认白色
+
+                // 处理切线 (如果有)
+                if (tangentBuffer) {
+                    vert.tangent = glm::make_vec3(&tangentBuffer[v * 4]);
+                }
+                else {
+                    vert.tangent = glm::vec3(0.0f);
+                }
+
+                vertexBuffer.push_back(vert);
+            }
+
+            node->mesh->primitives.push_back(newPrim);
+        }
+    }
+
+    // 3. 递归处理子节点
+    if (parentNode) {
+        parentNode->children.push_back(node);
+    }
+    else {
+        nodes.push_back(node); // 根节点
+    }
+    linearNodes.push_back(node); // 记录到线性列表，方便管理
+
+    for (int childIndex : inputNode.children) {
+        loadNode(inputModel.nodes[childIndex], inputModel, node, indexBuffer, vertexBuffer);
+    }
+}
+
+// --- 主加载函数 ---
+void PBRApplication::loadGLTFFile(std::string filename) {
+    tinygltf::Model gltfModel;
+    tinygltf::TinyGLTF loader;
+    std::string err;
+    std::string warn;
+
+    bool ret = false;
+    if (filename.find(".glb") != std::string::npos) {
+        ret = loader.LoadBinaryFromFile(&gltfModel, &err, &warn, filename); // 加载 .glb
+    }
+    else {
+        ret = loader.LoadASCIIFromFile(&gltfModel, &err, &warn, filename); // 加载 .gltf
+    }
+
+    if (!warn.empty()) std::cout << "GLTF Warn: " << warn << std::endl;
+    if (!err.empty()) std::cerr << "GLTF Error: " << err << std::endl;
+    if (!ret) throw std::runtime_error("Failed to parse glTF file");
+
+    // 清空现有数据
+    vertices.clear();
+    indices.clear();
+    nodes.clear();
+    linearNodes.clear(); // 别忘了清理内存 (delete nodes)，这里暂略
+
+    // 获取默认场景
+    const tinygltf::Scene& scene = gltfModel.scenes[gltfModel.defaultScene > -1 ? gltfModel.defaultScene : 0];
+
+    // 遍历场景根节点
+    for (size_t i = 0; i < scene.nodes.size(); i++) {
+        const tinygltf::Node& node = gltfModel.nodes[scene.nodes[i]];
+        loadNode(node, gltfModel, nullptr, indices, vertices);
+    }
+
+    std::cout << "GLTF loaded: " << vertices.size() << " vertices, " << indices.size() << " indices." << std::endl;
+}
+
+void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials) {
+    // 1. 计算全局变换
+    glm::mat4 globalTransform = accumulatedTransform * node->matrix;
+
+    if (node->mesh) {
+        // 2. Push Constants: 使用传入的 currentPipelineLayout
+        // 无论是阴影还是主渲染，都需要矩阵
+        vkCmdPushConstants(commandBuffer, currentPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::mat4), &globalTransform);
+
+        for (const auto& primitive : node->mesh->primitives) {
+            // 3. 材质绑定: 仅在 bindMaterials 为 true 时执行 (即主渲染通道)
+            if (bindMaterials) {
+                if (primitive.materialIndex >= 0 && primitive.materialIndex < materials.size()) {
+                    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipelineLayout, 0, 1, &materials[primitive.materialIndex].descriptorSets[currentFrame], 0, nullptr);
+                }
+                else {
+                    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
+                }
+            }
+
+            // 4. 绘制
+            vkCmdDrawIndexed(commandBuffer, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+        }
+    }
+
+    // 5. 递归
+    for (Node* child : node->children) {
+        drawNode(commandBuffer, child, globalTransform, currentPipelineLayout, bindMaterials);
+    }
 }
