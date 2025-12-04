@@ -314,5 +314,7 @@ private:
 
     void loadNode(const tinygltf::Node& inputNode, const tinygltf::Model& inputModel, Node* parentNode, std::vector<uint32_t>& indexBuffer, std::vector<Vertex>& vertexBuffer);
     void loadGLTFFile(std::string filename);
+    void loadGLTFMaterials(const tinygltf::Model& model);
+    void createMaterialDescriptorSets(PBRMaterial& mat);
     void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials);
 };

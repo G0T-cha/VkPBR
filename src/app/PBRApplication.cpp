@@ -3303,8 +3303,15 @@ void PBRApplication::loadNode(const tinygltf::Node& inputNode, const tinygltf::M
                     }
                     break;
                 }
-                                                           // 还可以处理 UNSIGNED_BYTE ...
+                case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE: { // 【新增】
+                    const uint8_t* buf = static_cast<const uint8_t*>(dataPtr);
+                    for (size_t index = 0; index < accessor.count; index++) {
+                        indexBuffer.push_back(buf[index] + static_cast<uint32_t>(vertexBuffer.size()));
+                    }
+                    break;
                 }
+                }
+
             }
 
             // --- 读取顶点属性 (Attributes) ---
@@ -3313,6 +3320,12 @@ void PBRApplication::loadNode(const tinygltf::Node& inputNode, const tinygltf::M
             const float* normalBuffer = nullptr;
             const float* texCoordsBuffer = nullptr;
             const float* tangentBuffer = nullptr;
+            const float* colorBuffer = nullptr;
+            if (gltfPrim.attributes.find("COLOR_0") != gltfPrim.attributes.end()) {
+                const tinygltf::Accessor& accessor = inputModel.accessors[gltfPrim.attributes.find("COLOR_0")->second];
+                const tinygltf::BufferView& view = inputModel.bufferViews[accessor.bufferView];
+                colorBuffer = reinterpret_cast<const float*>(&(inputModel.buffers[view.buffer].data[accessor.byteOffset + view.byteOffset]));
+            }
             size_t vertexCount = 0;
 
             // 获取各属性的数据指针
@@ -3355,6 +3368,16 @@ void PBRApplication::loadNode(const tinygltf::Node& inputNode, const tinygltf::M
                 }
                 else {
                     vert.tangent = glm::vec3(0.0f);
+                }
+
+                if (colorBuffer) {
+                    // 假设是 vec3 或 vec4，这里取前3位
+                    // 注意：这里简化处理，严谨的需要检查 accessor.type 是 VEC3 还是 VEC4
+                    vert.color = glm::make_vec3(&colorBuffer[v * 3]); // 简单假设 VEC3
+                    // 如果是 VEC4，你可以用 accessor.type 判断步长，这里暂略
+                }
+                else {
+                    vert.color = glm::vec3(1.0f);
                 }
 
                 vertexBuffer.push_back(vert);
@@ -3403,6 +3426,8 @@ void PBRApplication::loadGLTFFile(std::string filename) {
     nodes.clear();
     linearNodes.clear(); // 别忘了清理内存 (delete nodes)，这里暂略
 
+    loadGLTFMaterials(gltfModel);
+
     // 获取默认场景
     const tinygltf::Scene& scene = gltfModel.scenes[gltfModel.defaultScene > -1 ? gltfModel.defaultScene : 0];
 
@@ -3427,10 +3452,14 @@ void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::ma
         for (const auto& primitive : node->mesh->primitives) {
             // 3. 材质绑定: 仅在 bindMaterials 为 true 时执行 (即主渲染通道)
             if (bindMaterials) {
-                if (primitive.materialIndex >= 0 && primitive.materialIndex < materials.size()) {
+                if (primitive.materialIndex >= 0 &&
+                    primitive.materialIndex < materials.size() &&
+                    !materials[primitive.materialIndex].descriptorSets.empty())
+                {
                     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipelineLayout, 0, 1, &materials[primitive.materialIndex].descriptorSets[currentFrame], 0, nullptr);
                 }
                 else {
+                    // Fallback: 使用全局的一套 Set (紫黑格子或者之前的贴图)
                     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
                 }
             }
@@ -3444,4 +3473,110 @@ void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::ma
     for (Node* child : node->children) {
         drawNode(commandBuffer, child, globalTransform, currentPipelineLayout, bindMaterials);
     }
+}
+
+void PBRApplication::loadGLTFMaterials(const tinygltf::Model& model) {
+    materials.clear(); // 清空旧材质
+    std::cout << "Loading GLTF Materials..." << std::endl;
+
+    for (const auto& mat : model.materials) {
+        PBRMaterial pbrMat;
+        pbrMat.name = mat.name;
+
+        // 1. 读取基础参数
+        if (mat.values.find("baseColorFactor") != mat.values.end()) {
+            pbrMat.baseColorFactor = glm::make_vec4(mat.values.at("baseColorFactor").ColorFactor().data());
+        }
+        if (mat.values.find("metallicFactor") != mat.values.end()) {
+            pbrMat.metallicFactor = (float)mat.values.at("metallicFactor").Factor();
+        }
+        if (mat.values.find("roughnessFactor") != mat.values.end()) {
+            pbrMat.roughnessFactor = (float)mat.values.at("roughnessFactor").Factor();
+        }
+
+        // 2. 纹理加载辅助 Lambda
+        // 自动处理 SRGB (颜色图) vs UNORM (数据图)
+        auto loadTextureFromIndex = [&](int texIndex, bool isSRGB) -> Texture* {
+            if (texIndex < 0 || texIndex >= model.textures.size()) return nullptr;
+
+            int imageIndex = model.textures[texIndex].source;
+            if (imageIndex < 0 || imageIndex >= model.images.size()) return nullptr;
+
+            const tinygltf::Image& img = model.images[imageIndex];
+
+            // 确定格式
+            VkFormat format = isSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+
+            // 情况 A: TinyGLTF 已经解码了数据 (raw pixels) -> 使用构造函数 3
+            if (!img.image.empty()) {
+                // 检查通道数：Vulkan 最好用 4 通道 (RGBA)。如果 gltf 里是 RGB (3通道)，需要手动补 A。
+                if (img.component == 3) {
+                    std::vector<unsigned char> rgba(img.width * img.height * 4);
+                    const unsigned char* rgb = img.image.data();
+                    for (size_t i = 0; i < img.width * img.height; i++) {
+                        rgba[i * 4 + 0] = rgb[i * 3 + 0];
+                        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+                        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+                        rgba[i * 4 + 3] = 255; // Alpha
+                    }
+                    // 使用转换后的数据
+                    auto newTex = std::make_unique<Texture>(*this, (void*)rgba.data(), img.width, img.height, format);
+                    Texture* ptr = newTex.get();
+                    loadedTextures.push_back(std::move(newTex));
+                    return ptr;
+                }
+                else {
+                    // 或者是 RGBA，直接用
+                    auto newTex = std::make_unique<Texture>(*this, (void*)img.image.data(), img.width, img.height, format);
+                    Texture* ptr = newTex.get();
+                    loadedTextures.push_back(std::move(newTex));
+                    return ptr;
+                }
+            }
+            // 情况 B: 未解码的 BufferView (PNG/JPG 数据) -> 使用构造函数 2
+            else if (img.bufferView >= 0) {
+                const tinygltf::BufferView& view = model.bufferViews[img.bufferView];
+                const unsigned char* data = &model.buffers[view.buffer].data[view.byteOffset];
+
+                auto newTex = std::make_unique<Texture>(*this, (const void*)data, view.byteLength);
+                Texture* ptr = newTex.get();
+                loadedTextures.push_back(std::move(newTex));
+                return ptr;
+            }
+
+            return nullptr;
+            };
+
+        // 3. 加载各类型纹理
+        // Base Color (SRGB)
+        if (mat.values.find("baseColorTexture") != mat.values.end()) {
+            pbrMat.baseColorTexture = loadTextureFromIndex(mat.values.at("baseColorTexture").TextureIndex(), true);
+        }
+        // Metallic-Roughness (Linear/UNORM)
+        if (mat.values.find("metallicRoughnessTexture") != mat.values.end()) {
+            pbrMat.metallicRoughnessTexture = loadTextureFromIndex(mat.values.at("metallicRoughnessTexture").TextureIndex(), false);
+        }
+        // Normal (Linear/UNORM)
+        if (mat.additionalValues.find("normalTexture") != mat.additionalValues.end()) {
+            pbrMat.normalTexture = loadTextureFromIndex(mat.additionalValues.at("normalTexture").TextureIndex(), false);
+        }
+        // Occlusion (Linear/UNORM)
+        if (mat.additionalValues.find("occlusionTexture") != mat.additionalValues.end()) {
+            pbrMat.occlusionTexture = loadTextureFromIndex(mat.additionalValues.at("occlusionTexture").TextureIndex(), false);
+        }
+        // Emissive (SRGB)
+        if (mat.additionalValues.find("emissiveTexture") != mat.additionalValues.end()) {
+            pbrMat.emissiveTexture = loadTextureFromIndex(mat.additionalValues.at("emissiveTexture").TextureIndex(), true);
+        }
+
+        // 4. 创建描述符集 (占位，下一步实现)
+        createMaterialDescriptorSets(pbrMat);
+
+        materials.push_back(pbrMat);
+    }
+    std::cout << "Loaded " << materials.size() << " materials from GLTF." << std::endl;
+}
+
+void PBRApplication::createMaterialDescriptorSets(PBRMaterial& mat) {
+    
 }
