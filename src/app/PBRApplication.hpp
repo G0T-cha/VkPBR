@@ -23,6 +23,7 @@ struct PBRMaterial {
     glm::vec4 baseColorFactor = glm::vec4(1.0f);
     float metallicFactor = 1.0f;
     float roughnessFactor = 1.0f;
+    float occlusionStrength = 1.0f;
 
     // 纹理指针 (不拥有资源，仅引用)
     Texture* baseColorTexture = nullptr;
@@ -30,6 +31,11 @@ struct PBRMaterial {
     Texture* normalTexture = nullptr;
     Texture* occlusionTexture = nullptr;
     Texture* emissiveTexture = nullptr;
+
+    bool useMetallicMap = true;
+    bool useRoughnessMap = true;
+    bool useNormalMap = true;
+    bool useOcclusionMap = true;
 
     // 对应的描述符集 (每帧一个，用于绑定到 Shader)
     // 注意：需要根据你的 MAX_FRAMES_IN_FLIGHT 调整，这里简化为一个成员，实际可能需要 std::vector
@@ -76,7 +82,7 @@ struct Node {
 class PBRApplication : public VulkanBase {
 public:
     void run();
-    Camera camera{ glm::vec3(0.0f, 2.0f, 3.0f), glm::vec3(0.0f, 1.0f, 0.0f), -90.0f, -30.0f };
+    Camera camera{ glm::vec3(0.0f, 7.0f, 8.0f), glm::vec3(0.0f, 1.0f, 0.0f), -90.0f, -40.0f };
     float deltaTime = 0.0f;
     float lastFrameTime = 0.0f;
 
@@ -208,6 +214,7 @@ private:
     std::vector<std::string> textureFileList;
     int selectedTextureIndex = -1;
     void scanTexturesDirectory();
+    int selectedMatIndex = -1;
 
     // 立方体资源
     std::vector<Vertex> cubeVertices;
@@ -317,4 +324,7 @@ private:
     void loadGLTFMaterials(const tinygltf::Model& model);
     void createMaterialDescriptorSets(PBRMaterial& mat);
     void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials);
+
+    void reloadMaterialTexture(PBRMaterial& mat, Texture*& texPtr, std::string path, int binding);
+
 };

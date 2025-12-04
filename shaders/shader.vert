@@ -38,6 +38,14 @@ layout(binding = 0) uniform UniformBufferObject {
 
 layout(push_constant) uniform PushConsts {
     mat4 model;
+    vec4 baseColorFactor;
+    float metallicFactor;
+    float roughnessFactor;
+    float occlusionStrength; // 【新增】必须插在 int 之前，保持和 C++ 结构体顺序一致
+    int useMetallicMap;
+    int useRoughnessMap;
+    int useNormalMap;
+    int useOcclusionMap;
 } pushConsts;
 
 // 输出到片元着色器

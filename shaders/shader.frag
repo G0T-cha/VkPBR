@@ -38,13 +38,24 @@ layout(binding = 0) uniform UniformBufferObject {
 // 目前 C++ 代码只绑定了 Binding 1，后续我们需要更新 C++ 来绑定剩下这些
 layout(binding = 1) uniform sampler2D albedoMap;
 layout(binding = 2) uniform sampler2D normalMap;
-layout(binding = 3) uniform sampler2D metallicMap;
-layout(binding = 4) uniform sampler2D roughnessMap;
+layout(binding = 3) uniform sampler2D metallicRoughnessMap;
 layout(binding = 5) uniform sampler2D aoMap;
 layout(binding = 6) uniform samplerCube irradianceMap;
 layout(binding = 7) uniform samplerCube prefilterMap;
 layout(binding = 8) uniform sampler2D brdfLUT;
 layout(binding = 9) uniform samplerCube shadowMap;
+
+layout(push_constant) uniform PushConsts {
+    mat4 model;
+    vec4 baseColorFactor;
+    float metallicFactor;
+    float roughnessFactor;
+    float occlusionStrength;
+    int useMetallicMap;
+    int useRoughnessMap;
+    int useNormalMap;
+    int useOcclusionMap;
+} pushConsts;
 
 const float FAR_PLANE = 25.0;
 
@@ -162,25 +173,39 @@ void main() {
     // 如果开关打开，用贴图；否则用白色(或其他默认色)
     vec3 albedo = (ubo.useAlbedoMap == 1) ? pow(albedoSample.rgb, vec3(2.2)) : vec3(1.0); 
 
-    // 2. Metallic (金属度)
-    // 如果开关打开，采样 binding=3；否则用 ubo.metallic
-    float metallicSample = texture(metallicMap, inTexCoord).r;
-    float metallic = (ubo.useMetallicMap == 1) ? metallicSample : ubo.metallic;
+    /*float metallic = ubo.metallic;
+    if (ubo.useMetallicMap == 1) {
+        metallic = mrSample.b; 
+    }
 
-    // 3. Roughness (粗糙度)
-    // 如果开关打开，采样 binding=4；否则用 ubo.roughness
-    float roughnessSample = texture(roughnessMap, inTexCoord).r;
-    float roughness = (ubo.useRoughnessMap == 1) ? roughnessSample : ubo.roughness;
+    float roughness = ubo.roughness;
+    if (ubo.useRoughnessMap == 1) {
+        roughness = mrSample.g;
+    }
+    roughness = max(roughness, 0.05);*/
+
+    vec4 mrSample = texture(metallicRoughnessMap, inTexCoord);
+
+    // 2. 金属度计算
+    // 逻辑：(开关 ? 采样值 : 1.0) * Factor
+    float metalSample = (pushConsts.useMetallicMap == 1) ? mrSample.b : 1.0;
+    float metallic = metalSample * pushConsts.metallicFactor;
+
+    // 3. 粗糙度计算
+    float roughSample = (pushConsts.useRoughnessMap == 1) ? mrSample.g : 1.0;
+    float roughness = roughSample * pushConsts.roughnessFactor;
     roughness = max(roughness, 0.05);
 
 
     // 4. AO (环境光遮蔽)
     float aoSample = texture(aoMap, inTexCoord).r;
-    float ao = (ubo.useAoMap == 1) ? aoSample : ubo.ao;
+    float ao = (pushConsts.useOcclusionMap == 1) ? aoSample : ubo.ao;
+    ao = 1.0 + pushConsts.occlusionStrength * (ao - 1.0);
+    ao = clamp(ao, 0.0, 1.0);
 
     // 5. 法线处理
     vec3 N;
-    if (ubo.useNormalMap == 1) {
+    if (pushConsts.useNormalMap == 1) {
         vec3 normalSample = texture(normalMap, inTexCoord).rgb;
         normalSample = normalSample * 2.0 - 1.0;   
         N = normalize(inTBN * normalSample);

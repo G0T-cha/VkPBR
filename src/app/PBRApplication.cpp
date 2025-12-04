@@ -9,6 +9,22 @@
 #include <iostream>
 #include <chrono>
 
+
+
+struct MaterialPushConsts {
+    glm::mat4 modelMatrix;      // 64
+    glm::vec4 baseColorFactor;  // 16
+    float metallicFactor;       // 4
+    float roughnessFactor;      // 4
+    float occlusionStrength;
+    int useMetallicMap;         // 4
+    int useRoughnessMap;        // 4
+    int useNormalMap;           // 4
+    int useOcclusionMap;        // 4
+};
+
+
+
 const std::string MODEL_PATH = "models/viking_room.obj";
 const std::string TEXTURE_PATH = "textures/viking_room.png";
 
@@ -216,57 +232,107 @@ void PBRApplication::drawImGui() {
 
     // 1. Albedo 开关
     ImGui::Separator();
-    ImGui::Checkbox("Use Albedo Map", &useAlbedoMap);
-    ImGui::SameLine(); // 让按钮显示在复选框旁边
-    if (ImGui::Button("Load##Albedo")) { // ##后面是ID，防止按钮名字重复冲突
-        loadTexture(texturePathBuffer, albedoTexture, 1);
-        useAlbedoMap = true; // 加载后自动勾选
-    }
+    if (ImGui::CollapsingHeader("Materials List", ImGuiTreeNodeFlags_DefaultOpen)) {
 
-    // 2. Metallic (金属度)
-    ImGui::Separator();
-    ImGui::Checkbox("Use Metallic Map", &useMetallicMap);
-    ImGui::SameLine();
-    if (ImGui::Button("Load##Metallic")) {
-        loadTexture(texturePathBuffer, metallicTexture, 3); // Binding 3
-        useMetallicMap = true;
-    }
-    // 如果不使用贴图，允许手动拖动值
-    if (!useMetallicMap) {
-        ImGui::SliderFloat("Metallic Val", &metallic, 0.0f, 1.0f);
-    }
+        // 1. 材质列表 (用于选择 selectedMatIndex)
+        // ----------------------------------------------------
+        ImGui::Text("Loaded Materials: %d", (int)materials.size());
+        // 列表框高度
+        if (ImGui::BeginListBox("##MatList", ImVec2(-FLT_MIN, 5 * ImGui::GetTextLineHeightWithSpacing()))) {
+            for (int i = 0; i < materials.size(); i++) {
+                const bool is_selected = (selectedMatIndex == i);
+                // 如果材质没名字，这就给个默认名
+                std::string display_name = materials[i].name.empty() ? ("Material " + std::to_string(i)) : materials[i].name;
 
-    // 3. Roughness (粗糙度)
-    ImGui::Separator();
-    ImGui::Checkbox("Use Roughness Map", &useRoughnessMap);
-    ImGui::SameLine();
-    if (ImGui::Button("Load##Roughness")) {
-        loadTexture(texturePathBuffer, roughnessTexture, 4); // Binding 4
-        useRoughnessMap = true;
-    }
-    if (!useRoughnessMap) {
-        ImGui::SliderFloat("Roughness Val", &roughness, 0.05f, 1.0f);
-    }
+                if (ImGui::Selectable(display_name.c_str(), is_selected)) {
+                    selectedMatIndex = i; // 【这里更新选中项】
+                }
+                if (is_selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndListBox();
+        }
 
-    // 4. Normal (法线)
-    ImGui::Separator();
-    ImGui::Checkbox("Use Normal Map", &useNormalMap);
-    ImGui::SameLine();
-    if (ImGui::Button("Load##Normal")) {
-        loadTexture(texturePathBuffer, normalTexture, 2); // Binding 2
-        useNormalMap = true;
-    }
+        // 2. 材质详情编辑区 (你提供的代码放在这里)
+        // ----------------------------------------------------
+        if (selectedMatIndex >= 0 && selectedMatIndex < materials.size()) {
+            PBRMaterial& mat = materials[selectedMatIndex];
 
-    // 5. AO (环境光遮蔽) - 【这里是你之前缺失的】
-    ImGui::Separator();
-    ImGui::Checkbox("Use AO Map", &useAoMap);
-    ImGui::SameLine();
-    if (ImGui::Button("Load##AO")) {
-        loadTexture(texturePathBuffer, aoTexture, 5); // Binding 5
-        useAoMap = true;
-    }
-    if (!useAoMap) {
-        ImGui::SliderFloat("AO Val", &ao, 0.0f, 1.0f);
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.4f, 1.0f), "Editing: %s", mat.name.c_str());
+            ImGui::TextDisabled("Load Source: %s", texturePathBuffer);
+
+            // --- Base Color 控制 ---
+            ImGui::ColorEdit4("Base Color", &mat.baseColorFactor.x);
+            if (ImGui::Button("Load Albedo Map")) {
+                reloadMaterialTexture(mat, mat.baseColorTexture, texturePathBuffer, 1);
+                // 这里不需要开关，默认有图就用图
+            }
+
+            // ----------------------------------------------------
+            // 这里是你提供的金属度/粗糙度控制代码
+            // ----------------------------------------------------
+            ImGui::Separator();
+
+            // 1. 替换材质按钮
+            if (ImGui::Button("Load Metal/Rough Map")) {
+                // 加载新图 -> Binding 3 -> 自动开启开关
+                reloadMaterialTexture(mat, mat.metallicRoughnessTexture, texturePathBuffer, 3);
+                mat.useMetallicMap = true;
+                mat.useRoughnessMap = true;
+            }
+
+            // 2. 开关控制 (允许用户强制关闭贴图效果)
+            if (mat.metallicRoughnessTexture) {
+                ImGui::Checkbox("Use Metal Map (B)", &mat.useMetallicMap);
+            }
+            else {
+                ImGui::BeginDisabled();
+                ImGui::Checkbox("No Map##Metal", &mat.useMetallicMap);
+                ImGui::EndDisabled();
+            }
+
+            // 3. 数值滑块
+            ImGui::SliderFloat("Metallic Factor", &mat.metallicFactor, 0.0f, 1.0f);
+
+            // ----------------------------------------------------
+            // 粗糙度控制区
+            // ----------------------------------------------------
+            ImGui::Separator();
+            // (粗糙度共享上面的 Load 按钮，只需控制开关)
+            if (mat.metallicRoughnessTexture) {
+                ImGui::Checkbox("Use Rough Map (G)", &mat.useRoughnessMap);
+            }
+            else {
+                ImGui::BeginDisabled();
+                ImGui::Checkbox("No Map##Rough", &mat.useRoughnessMap);
+                ImGui::EndDisabled();
+            }
+            ImGui::SliderFloat("Roughness Factor", &mat.roughnessFactor, 0.0f, 1.0f);
+
+            // --- Normal 控制 ---
+            ImGui::Separator();
+            if (ImGui::Button("Load Normal Map")) {
+                reloadMaterialTexture(mat, mat.normalTexture, texturePathBuffer, 2);
+                mat.useNormalMap = true;
+            }
+            if (mat.normalTexture) {
+                ImGui::Checkbox("Use Normal Map", &mat.useNormalMap);
+            }
+
+            if (ImGui::Button("Load Occlusion Map")) {
+                reloadMaterialTexture(mat, mat.occlusionTexture, texturePathBuffer, 5); // Binding 5
+                mat.useOcclusionMap = true;
+            }
+            if (mat.occlusionTexture) {
+                ImGui::Checkbox("Use Occlusion", &mat.useOcclusionMap);
+            }
+            else {
+                ImGui::BeginDisabled();
+                ImGui::Checkbox("No Map##AO", &mat.useOcclusionMap);
+                ImGui::EndDisabled();
+            }
+            ImGui::SliderFloat("AO Strength", &mat.occlusionStrength, 0.0f, 2.0f);
+        }
     }
 
     // IBL 环境光控制
@@ -414,7 +480,7 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
             float x = cos(angle) * radius;
             float z = sin(angle) * radius;
             //float y = 2.0f + sin(time * 2.0f + i) * 0.5f;
-            float y = 2.0f;
+            float y = 1.0f;
 
             pointLightPositions[i] = glm::vec4(x, y, z, 1.0f);
         }
@@ -424,7 +490,7 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
         float fixed_radius = 5.0f; // 使用旋转轨迹的半径
 
         // 将第一个光源固定在 (3.0, 2.0, 0.0) 处
-        pointLightPositions[0] = glm::vec4(0.0f, 0.0f, 3.0f, 1.0f);
+        pointLightPositions[0] = glm::vec4(0.0f, 1.0f, 5.0f, 1.0f);
 
         // 如果只需要第一个光源，可以跳过初始化其他的
         // 如果需要其他光源静止在其他位置，继续设置：
@@ -532,6 +598,8 @@ void PBRApplication::cleanup() {
     roughnessTexture.reset();
     aoTexture.reset();
     hdrTexture.reset();
+
+    loadedTextures.clear();
 
     vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
     vkDestroyBuffer(device, indexBuffer, nullptr);
@@ -760,7 +828,7 @@ void PBRApplication::createGraphicsPipeline() {
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT; // 在顶点着色器中使用
     pushConstantRange.offset = 0;
-    pushConstantRange.size = sizeof(glm::mat4); // 大小为一个 4x4 矩阵
+    pushConstantRange.size = sizeof(glm::mat4) + sizeof(glm::vec4) + sizeof(float) * 3 + sizeof(int) * 4; // 大小为一个 4x4 矩阵
 
     // 管线布局 (绑定 Descriptor Set Layout)
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
@@ -832,20 +900,20 @@ void PBRApplication::createDescriptorSetLayout() {
     normalLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     // 3: Metallic Map
-    VkDescriptorSetLayoutBinding metallicLayoutBinding{};
-    metallicLayoutBinding.binding = 3;
-    metallicLayoutBinding.descriptorCount = 1;
-    metallicLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    metallicLayoutBinding.pImmutableSamplers = nullptr;
-    metallicLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutBinding metallicRoughnessLayoutBinding{};
+    metallicRoughnessLayoutBinding.binding = 3;
+    metallicRoughnessLayoutBinding.descriptorCount = 1;
+    metallicRoughnessLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    metallicRoughnessLayoutBinding.pImmutableSamplers = nullptr;
+    metallicRoughnessLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     // 4: Roughness Map
-    VkDescriptorSetLayoutBinding roughnessLayoutBinding{};
+    /*VkDescriptorSetLayoutBinding roughnessLayoutBinding{};
     roughnessLayoutBinding.binding = 4;
     roughnessLayoutBinding.descriptorCount = 1;
     roughnessLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     roughnessLayoutBinding.pImmutableSamplers = nullptr;
-    roughnessLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    roughnessLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;*/
 
     // 5: AO Map
     VkDescriptorSetLayoutBinding aoLayoutBinding{};
@@ -886,12 +954,11 @@ void PBRApplication::createDescriptorSetLayout() {
     shadowLayoutBinding.pImmutableSamplers = nullptr;
     shadowLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
-    std::array<VkDescriptorSetLayoutBinding, 10> bindings = {
+    std::array<VkDescriptorSetLayoutBinding, 9> bindings = {
        uboLayoutBinding,
        albedoLayoutBinding,
        normalLayoutBinding,
-       metallicLayoutBinding,
-       roughnessLayoutBinding,
+       metallicRoughnessLayoutBinding,
        aoLayoutBinding,
        irradianceLayoutBinding,
        prefilterLayoutBinding,
@@ -915,11 +982,14 @@ void PBRApplication::createDescriptorSetLayout() {
 void PBRApplication::createDescriptorPool() {
     std::array<VkDescriptorPoolSize, 2> poolSizes{};
 
+    uint32_t materialCount = static_cast<uint32_t>(materials.size());
+    uint32_t totalSets = (materialCount + 1) * MAX_FRAMES_IN_FLIGHT + 10;
+
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    poolSizes[0].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+    poolSizes[0].descriptorCount = totalSets;
 
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[1].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT * 8 + 10);
+    poolSizes[1].descriptorCount = totalSets * 9;
     
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -934,143 +1004,220 @@ void PBRApplication::createDescriptorPool() {
 
 // 分配并配置描述符集，将统一缓冲区和纹理采样器绑定到描述符集中
 void PBRApplication::createDescriptorSets() {
-    std::cout << "DEBUG: Using Layout Handle in CreateSets: " << descriptorSetLayout << std::endl;
+    // -----------------------------------------------------------
+    // 1. 创建全局默认 Set (用于没有材质的物体)
+    // -----------------------------------------------------------
     std::vector<VkDescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, descriptorSetLayout);
     VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     allocInfo.descriptorPool = descriptorPool;
     allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
     allocInfo.pSetLayouts = layouts.data();
-    descriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
-    if (vkAllocateDescriptorSets(device, &allocInfo, descriptorSets.data()) != VK_SUCCESS) throw std::runtime_error("failed to allocate descriptor sets!");
 
+    descriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+    if (vkAllocateDescriptorSets(device, &allocInfo, descriptorSets.data()) != VK_SUCCESS)
+        throw std::runtime_error("failed to allocate descriptor sets!");
+
+    // 定义 Helper: 获取纹理信息
+    auto getImageInfo = [&](Texture* texturePtr) {
+        VkDescriptorImageInfo info{};
+        info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        // 如果指针有效用指针，否则用 dummyTexture
+        Texture* t = (texturePtr != nullptr) ? texturePtr : dummyTexture.get();
+        info.imageView = t->getImageView();
+        info.sampler = t->getSampler();
+        return info;
+        };
+
+    // 准备全局 IBL 资源信息
+    VkDescriptorImageInfo irradianceInfo = { irradianceCubeSampler, irradianceCubeImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo prefilterInfo = { prefilterCubeSampler, prefilterCubeImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo brdfInfo = { brdfLUTSampler, brdfLUTImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo shadowInfo = { pointShadowSampler, pointShadowImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+
+    // 填充全局 Set
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         VkDescriptorBufferInfo bufferInfo{};
         bufferInfo.buffer = uniformBuffers[i];
         bufferInfo.offset = 0;
         bufferInfo.range = sizeof(UniformBufferObject);
 
-        // 获取纹理资源
-        auto getImageInfo = [&](std::unique_ptr<Texture>& texturePtr) {
-            VkDescriptorImageInfo info{};
-            info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            // 核心逻辑：指针有效就用指针，无效就用 dummy
-            Texture* t = (texturePtr != nullptr) ? texturePtr.get() : dummyTexture.get();
-            info.imageView = t->getImageView();
-            info.sampler = t->getSampler();
-            return info;
-        };
+        // 使用成员变量里的贴图 (全局手动加载的)
+        VkDescriptorImageInfo albedoInfo = getImageInfo(albedoTexture.get());
+        VkDescriptorImageInfo normalInfo = getImageInfo(normalTexture.get());
+        VkDescriptorImageInfo mrInfo = getImageInfo(metallicTexture.get()); // UI 加载的
+        VkDescriptorImageInfo aoInfo = getImageInfo(aoTexture.get());
 
-        VkDescriptorImageInfo albedoInfo = getImageInfo(albedoTexture);
-        VkDescriptorImageInfo normalInfo = getImageInfo(normalTexture);
-        VkDescriptorImageInfo metallicInfo = getImageInfo(metallicTexture);
-        VkDescriptorImageInfo roughnessInfo = getImageInfo(roughnessTexture);
-        VkDescriptorImageInfo aoInfo = getImageInfo(aoTexture); 
-        VkDescriptorImageInfo irradianceInfo{};
-        irradianceInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        irradianceInfo.imageView = irradianceCubeImageView; 
-        irradianceInfo.sampler = irradianceCubeSampler;     
-        VkDescriptorImageInfo prefilterInfo{};
-        prefilterInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        prefilterInfo.imageView = prefilterCubeImageView;
-        prefilterInfo.sampler = prefilterCubeSampler;
-        VkDescriptorImageInfo brdfInfo{};
-        brdfInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        brdfInfo.imageView = brdfLUTImageView;
-        brdfInfo.sampler = brdfLUTSampler;
-        VkDescriptorImageInfo shadowInfo{};
-        shadowInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        shadowInfo.imageView = pointShadowImageView;
-        shadowInfo.sampler = pointShadowSampler;
+        std::array<VkWriteDescriptorSet, 9> descriptorWrites{};
 
-        std::array<VkWriteDescriptorSet, 10> descriptorWrites{};
-
-        // Binding 0: UBO
+        // 0: UBO
         descriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[0].dstSet = descriptorSets[i];
         descriptorWrites[0].dstBinding = 0;
-        descriptorWrites[0].dstArrayElement = 0;
         descriptorWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         descriptorWrites[0].descriptorCount = 1;
         descriptorWrites[0].pBufferInfo = &bufferInfo;
 
-        // Binding 1: Albedo
+        // 1: Albedo
         descriptorWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[1].dstSet = descriptorSets[i];
         descriptorWrites[1].dstBinding = 1;
-        descriptorWrites[1].dstArrayElement = 0;
         descriptorWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[1].descriptorCount = 1;
-        descriptorWrites[1].pImageInfo = &albedoInfo; // 这里绑定 Albedo 贴图
+        descriptorWrites[1].pImageInfo = &albedoInfo;
 
-        // Binding 2: Normal (暂时重复绑定 textureObj)
+        // 2: Normal
         descriptorWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[2].dstSet = descriptorSets[i];
         descriptorWrites[2].dstBinding = 2;
-        descriptorWrites[2].dstArrayElement = 0;
         descriptorWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[2].descriptorCount = 1;
         descriptorWrites[2].pImageInfo = &normalInfo;
 
-        // Binding 3: Metallic (暂时重复)
+        // 3: Metallic-Roughness
         descriptorWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[3].dstSet = descriptorSets[i];
         descriptorWrites[3].dstBinding = 3;
-        descriptorWrites[3].dstArrayElement = 0;
         descriptorWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[3].descriptorCount = 1;
-        descriptorWrites[3].pImageInfo = &metallicInfo;
+        descriptorWrites[3].pImageInfo = &mrInfo;
 
-        // Binding 4: Roughness (暂时重复)
+        // 5: AO
         descriptorWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[4].dstSet = descriptorSets[i];
-        descriptorWrites[4].dstBinding = 4;
-        descriptorWrites[4].dstArrayElement = 0;
+        descriptorWrites[4].dstBinding = 5; // 注意 Binding ID
         descriptorWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[4].descriptorCount = 1;
-        descriptorWrites[4].pImageInfo = &roughnessInfo;
+        descriptorWrites[4].pImageInfo = &aoInfo;
 
-        // Binding 5: AO (暂时重复)
+        // 6,7,8,9: IBL & Shadow
         descriptorWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[5].dstSet = descriptorSets[i];
-        descriptorWrites[5].dstBinding = 5;
-        descriptorWrites[5].dstArrayElement = 0;
+        descriptorWrites[5].dstBinding = 6;
         descriptorWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[5].descriptorCount = 1;
-        descriptorWrites[5].pImageInfo = &aoInfo;
+        descriptorWrites[5].pImageInfo = &irradianceInfo;
 
         descriptorWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[6].dstSet = descriptorSets[i];
-        descriptorWrites[6].dstBinding = 6;
-        descriptorWrites[6].dstArrayElement = 0;
+        descriptorWrites[6].dstBinding = 7;
         descriptorWrites[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[6].descriptorCount = 1;
-        descriptorWrites[6].pImageInfo = &irradianceInfo;
+        descriptorWrites[6].pImageInfo = &prefilterInfo;
 
         descriptorWrites[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[7].dstSet = descriptorSets[i];
-        descriptorWrites[7].dstBinding = 7;
-        descriptorWrites[7].dstArrayElement = 0;
+        descriptorWrites[7].dstBinding = 8;
         descriptorWrites[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[7].descriptorCount = 1;
-        descriptorWrites[7].pImageInfo = &prefilterInfo;
+        descriptorWrites[7].pImageInfo = &brdfInfo;
 
         descriptorWrites[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[8].dstSet = descriptorSets[i];
-        descriptorWrites[8].dstBinding = 8;
-        descriptorWrites[8].dstArrayElement = 0;
+        descriptorWrites[8].dstBinding = 9;
         descriptorWrites[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[8].descriptorCount = 1;
-        descriptorWrites[8].pImageInfo = &brdfInfo;
-
-        descriptorWrites[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        descriptorWrites[9].dstSet = descriptorSets[i];
-        descriptorWrites[9].dstBinding = 9;
-        descriptorWrites[9].dstArrayElement = 0;
-        descriptorWrites[9].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        descriptorWrites[9].descriptorCount = 1;
-        descriptorWrites[9].pImageInfo = &shadowInfo;
+        descriptorWrites[8].pImageInfo = &shadowInfo;
 
         vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
+    }
+
+    // -----------------------------------------------------------
+    // 2. 为所有加载的 GLTF 材质创建 Sets
+    // -----------------------------------------------------------
+    for (auto& mat : materials) {
+        // 分配 Sets
+        mat.descriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+        if (vkAllocateDescriptorSets(device, &allocInfo, mat.descriptorSets.data()) != VK_SUCCESS) {
+            std::cerr << "Warning: Failed to allocate sets for material " << mat.name << std::endl;
+            continue;
+        }
+
+        // 填充 Sets
+        for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+            VkDescriptorBufferInfo bufferInfo{};
+            bufferInfo.buffer = uniformBuffers[i];
+            bufferInfo.offset = 0;
+            bufferInfo.range = sizeof(UniformBufferObject);
+
+            // 获取该材质特有的纹理
+            VkDescriptorImageInfo matAlbedo = getImageInfo(mat.baseColorTexture);
+            VkDescriptorImageInfo matNormal = getImageInfo(mat.normalTexture);
+            VkDescriptorImageInfo matMR = getImageInfo(mat.metallicRoughnessTexture);
+            VkDescriptorImageInfo matAO = getImageInfo(mat.occlusionTexture);
+
+            std::array<VkWriteDescriptorSet, 9> matWrites{};
+
+            // 0: UBO (共享全局 UBO)
+            matWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[0].dstSet = mat.descriptorSets[i];
+            matWrites[0].dstBinding = 0;
+            matWrites[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            matWrites[0].descriptorCount = 1;
+            matWrites[0].pBufferInfo = &bufferInfo;
+
+            // 1: Albedo
+            matWrites[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[1].dstSet = mat.descriptorSets[i];
+            matWrites[1].dstBinding = 1;
+            matWrites[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[1].descriptorCount = 1;
+            matWrites[1].pImageInfo = &matAlbedo;
+
+            // 2: Normal
+            matWrites[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[2].dstSet = mat.descriptorSets[i];
+            matWrites[2].dstBinding = 2;
+            matWrites[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[2].descriptorCount = 1;
+            matWrites[2].pImageInfo = &matNormal;
+
+            // 3: MR
+            matWrites[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[3].dstSet = mat.descriptorSets[i];
+            matWrites[3].dstBinding = 3;
+            matWrites[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[3].descriptorCount = 1;
+            matWrites[3].pImageInfo = &matMR;
+
+            // 5: AO
+            matWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[4].dstSet = mat.descriptorSets[i];
+            matWrites[4].dstBinding = 5;
+            matWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[4].descriptorCount = 1;
+            matWrites[4].pImageInfo = &matAO;
+
+            // 6,7,8,9: IBL & Shadow (共享全局资源)
+            matWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[5].dstSet = mat.descriptorSets[i];
+            matWrites[5].dstBinding = 6;
+            matWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[5].descriptorCount = 1;
+            matWrites[5].pImageInfo = &irradianceInfo;
+
+            matWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[6].dstSet = mat.descriptorSets[i];
+            matWrites[6].dstBinding = 7;
+            matWrites[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[6].descriptorCount = 1;
+            matWrites[6].pImageInfo = &prefilterInfo;
+
+            matWrites[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[7].dstSet = mat.descriptorSets[i];
+            matWrites[7].dstBinding = 8;
+            matWrites[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[7].descriptorCount = 1;
+            matWrites[7].pImageInfo = &brdfInfo;
+
+            matWrites[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            matWrites[8].dstSet = mat.descriptorSets[i];
+            matWrites[8].dstBinding = 9;
+            matWrites[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            matWrites[8].descriptorCount = 1;
+            matWrites[8].pImageInfo = &shadowInfo;
+
+            vkUpdateDescriptorSets(device, static_cast<uint32_t>(matWrites.size()), matWrites.data(), 0, nullptr);
+        }
     }
 }
 
@@ -3441,35 +3588,85 @@ void PBRApplication::loadGLTFFile(std::string filename) {
 }
 
 void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials) {
-    // 1. 计算全局变换
     glm::mat4 globalTransform = accumulatedTransform * node->matrix;
 
     if (node->mesh) {
-        // 2. Push Constants: 使用传入的 currentPipelineLayout
-        // 无论是阴影还是主渲染，都需要矩阵
-        vkCmdPushConstants(commandBuffer, currentPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::mat4), &globalTransform);
-
         for (const auto& primitive : node->mesh->primitives) {
-            // 3. 材质绑定: 仅在 bindMaterials 为 true 时执行 (即主渲染通道)
+
+            // =========================================================
+            // 修复点 1: 根据管线类型推送不同大小的 PushConstants
+            // =========================================================
             if (bindMaterials) {
+                // [主渲染通道]: 需要完整的材质参数 (104 bytes, Vert + Frag)
+                MaterialPushConsts pc{};
+                pc.modelMatrix = globalTransform;
+
+                // 默认 Fallback 值
+                pc.baseColorFactor = glm::vec4(1.0f);
+                pc.metallicFactor = this->metallic;
+                pc.roughnessFactor = this->roughness;
+                pc.occlusionStrength = 1.0f;
+                pc.useMetallicMap = 0;
+                pc.useRoughnessMap = 0;
+                pc.useNormalMap = 0;
+                pc.useOcclusionMap = 0;
+
+                // 如果有材质，填充材质参数
+                if (primitive.materialIndex >= 0 && primitive.materialIndex < materials.size()) {
+                    const auto& mat = materials[primitive.materialIndex];
+                    pc.baseColorFactor = mat.baseColorFactor;
+                    pc.metallicFactor = mat.metallicFactor;
+                    pc.roughnessFactor = mat.roughnessFactor;
+                    pc.occlusionStrength = mat.occlusionStrength;
+                    pc.useMetallicMap = mat.useMetallicMap ? 1 : 0;
+                    pc.useRoughnessMap = mat.useRoughnessMap ? 1 : 0;
+                    pc.useNormalMap = mat.useNormalMap ? 1 : 0;
+                    pc.useOcclusionMap = mat.useOcclusionMap ? 1 : 0;
+                }
+
+                vkCmdPushConstants(commandBuffer, currentPipelineLayout,
+                    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    0, sizeof(MaterialPushConsts), &pc);
+
+            }
+            else {
+                // [阴影/天空盒通道]: 只需要模型矩阵 (64 bytes, Vert only)
+                // 阴影管线定义时只给了 sizeof(mat4) 的空间，推多了会报错
+                vkCmdPushConstants(commandBuffer, currentPipelineLayout,
+                    VK_SHADER_STAGE_VERTEX_BIT,
+                    0, sizeof(glm::mat4), &globalTransform);
+            }
+
+            // =========================================================
+            // 修复点 2: 严格限制描述符绑定逻辑
+            // =========================================================
+            if (bindMaterials) {
+                // 只有在主渲染通道才允许绑定材质 Set
+                // 阴影通道使用的是在 recordCommandBuffer 里预先绑定的 ShadowSet (Set 0)
+
                 if (primitive.materialIndex >= 0 &&
                     primitive.materialIndex < materials.size() &&
                     !materials[primitive.materialIndex].descriptorSets.empty())
                 {
-                    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipelineLayout, 0, 1, &materials[primitive.materialIndex].descriptorSets[currentFrame], 0, nullptr);
+                    // 绑定特定材质 Set
+                    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        currentPipelineLayout, 0, 1,
+                        &materials[primitive.materialIndex].descriptorSets[currentFrame], 0, nullptr);
                 }
                 else {
-                    // Fallback: 使用全局的一套 Set (紫黑格子或者之前的贴图)
-                    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, currentPipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
+                    // Fallback: 绑定全局 Set
+                    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        currentPipelineLayout, 0, 1,
+                        &descriptorSets[currentFrame], 0, nullptr);
                 }
             }
+            // 如果 bindMaterials == false，什么都不做，直接用外部绑定的 Set (如阴影UBO)
 
-            // 4. 绘制
+            // 绘制
             vkCmdDrawIndexed(commandBuffer, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
         }
     }
 
-    // 5. 递归
     for (Node* child : node->children) {
         drawNode(commandBuffer, child, globalTransform, currentPipelineLayout, bindMaterials);
     }
@@ -3569,12 +3766,50 @@ void PBRApplication::loadGLTFMaterials(const tinygltf::Model& model) {
             pbrMat.emissiveTexture = loadTextureFromIndex(mat.additionalValues.at("emissiveTexture").TextureIndex(), true);
         }
 
+        pbrMat.useMetallicMap = (pbrMat.metallicRoughnessTexture != nullptr);
+        pbrMat.useRoughnessMap = (pbrMat.metallicRoughnessTexture != nullptr);
+        pbrMat.useNormalMap = (pbrMat.normalTexture != nullptr);
+        pbrMat.useOcclusionMap = (pbrMat.occlusionTexture != nullptr);
+        pbrMat.useOcclusionMap = (pbrMat.occlusionTexture != nullptr);
+        pbrMat.occlusionStrength = 1.0f;
+
         // 4. 创建描述符集 (占位，下一步实现)
         createMaterialDescriptorSets(pbrMat);
 
         materials.push_back(pbrMat);
     }
     std::cout << "Loaded " << materials.size() << " materials from GLTF." << std::endl;
+}
+
+void PBRApplication::reloadMaterialTexture(PBRMaterial& mat, Texture*& texPtr, std::string path, int binding) {
+    vkDeviceWaitIdle(device);
+    try {
+        std::cout << "Reloading texture for material [" << mat.name << "]: " << path << std::endl;
+        auto newTex = std::make_unique<Texture>(*this, path);
+        Texture* rawPtr = newTex.get();
+        loadedTextures.push_back(std::move(newTex)); // 接管内存
+
+        texPtr = rawPtr; // 更新材质指针
+
+        // 更新描述符集
+        for (auto& set : mat.descriptorSets) {
+            VkDescriptorImageInfo imageInfo{};
+            imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            imageInfo.imageView = rawPtr->getImageView();
+            imageInfo.sampler = rawPtr->getSampler();
+
+            VkWriteDescriptorSet descriptorWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            descriptorWrite.dstSet = set;
+            descriptorWrite.dstBinding = binding;
+            descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            descriptorWrite.descriptorCount = 1;
+            descriptorWrite.pImageInfo = &imageInfo;
+            vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Reload Error: " << e.what() << std::endl;
+    }
 }
 
 void PBRApplication::createMaterialDescriptorSets(PBRMaterial& mat) {
