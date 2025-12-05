@@ -267,21 +267,30 @@ private:
     void setupIBL(const std::string& hdrPath);
     void cleanupIBLResources();
 
-    VkImage pointShadowImage;        // 存储线性距离 (Color Attachment)
-    VkDeviceMemory pointShadowImageMemory;
-    VkImageView pointShadowImageView; // 用于 Shader 采样 (SRV)
+
+    static const int MAX_LIGHTS = 4; // 支持的光源数量
+
+    // --- 1. Color Attachments (改为数组) ---
+    // 存储线性距离 (R32 Float)
+    std::array<VkImage, MAX_LIGHTS> pointShadowImages;
+    std::array<VkDeviceMemory, MAX_LIGHTS> pointShadowImagesMemory;
+    std::array<VkImageView, MAX_LIGHTS> pointShadowImageViews;
+
+    // 采样器 (Sampler) 可以共用一个，不需要数组
     VkSampler pointShadowSampler;
 
-    VkImage pointShadowDepthImage;   // 深度缓冲 (Depth Attachment)
-    VkDeviceMemory pointShadowDepthImageMemory;
-    VkImageView pointShadowDepthImageView; // 作为 Framebuffer 的深度附件
+    // --- 2. Depth Attachments (改为数组) ---
+    // 深度缓冲 (D32)
+    std::array<VkImage, MAX_LIGHTS> pointShadowDepthImages;
+    std::array<VkDeviceMemory, MAX_LIGHTS> pointShadowDepthImagesMemory;
+    std::array<VkImageView, MAX_LIGHTS> pointShadowDepthImageViews;
 
     const uint32_t POINT_SHADOW_DIM = 1024; // 分辨率
 
     void createPointShadowResources();
 
     VkRenderPass pointShadowRenderPass;
-    VkFramebuffer pointShadowFramebuffer; // 一个 Framebuffer 包含 6 层
+    std::array<VkFramebuffer, MAX_LIGHTS> pointShadowFramebuffers; // 一个 Framebuffer 包含 6 层
 
     VkDescriptorSetLayout pointShadowDescriptorSetLayout; // 对应 Geometry Shader 的 UBO
     VkPipelineLayout pointShadowPipelineLayout;
@@ -293,12 +302,12 @@ private:
     void createPointShadowPipeline();
 
     // --- 阴影数据资源 ---
-    std::vector<VkBuffer> pointShadowUniformBuffers;
-    std::vector<VkDeviceMemory> pointShadowUniformBuffersMemory;
-    std::vector<void*> pointShadowUniformBuffersMapped;
+    std::vector<std::array<VkBuffer, MAX_LIGHTS>> pointShadowUniformBuffers;
+    std::vector<std::array<VkDeviceMemory, MAX_LIGHTS>> pointShadowUniformBuffersMemory;
+    std::vector<std::array<void*, MAX_LIGHTS>> pointShadowUniformBuffersMapped;
 
     VkDescriptorPool pointShadowDescriptorPool; // 建议单独创建一个池，避免干扰主流程
-    std::vector<VkDescriptorSet> pointShadowDescriptorSets;
+    std::vector<std::array<VkDescriptorSet, MAX_LIGHTS>> pointShadowDescriptorSets;
 
     // 初始化函数
     void createPointShadowUniformBuffers();

@@ -1,5 +1,6 @@
 #version 450
 
+
 layout(location = 0) in vec4 inFragPos;
 
 // 复用 Geometry Shader 的绑定，或者单独定义

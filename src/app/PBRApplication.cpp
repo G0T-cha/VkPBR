@@ -562,13 +562,20 @@ void PBRApplication::cleanup() {
 
     vkDestroySampler(device, pointShadowSampler, nullptr);
 
-    vkDestroyImageView(device, pointShadowImageView, nullptr);
-    vkDestroyImage(device, pointShadowImage, nullptr);
-    vkFreeMemory(device, pointShadowImageMemory, nullptr);
+    for (int i = 0; i < MAX_LIGHTS; i++) {
+        // Color Attachment
+        if (pointShadowImageViews[i]) vkDestroyImageView(device, pointShadowImageViews[i], nullptr);
+        if (pointShadowImages[i]) vkDestroyImage(device, pointShadowImages[i], nullptr);
+        if (pointShadowImagesMemory[i]) vkFreeMemory(device, pointShadowImagesMemory[i], nullptr);
 
-    vkDestroyImageView(device, pointShadowDepthImageView, nullptr);
-    vkDestroyImage(device, pointShadowDepthImage, nullptr);
-    vkFreeMemory(device, pointShadowDepthImageMemory, nullptr);
+        // Depth Attachment
+        if (pointShadowDepthImageViews[i]) vkDestroyImageView(device, pointShadowDepthImageViews[i], nullptr);
+        if (pointShadowDepthImages[i]) vkDestroyImage(device, pointShadowDepthImages[i], nullptr);
+        if (pointShadowDepthImagesMemory[i]) vkFreeMemory(device, pointShadowDepthImagesMemory[i], nullptr);
+
+        // Framebuffer
+        if (pointShadowFramebuffers[i]) vkDestroyFramebuffer(device, pointShadowFramebuffers[i], nullptr);
+    }
 
     /*vkDestroyPipeline(device, skyboxPipeline, nullptr);
     vkDestroyPipelineLayout(device, skyboxPipelineLayout, nullptr);
@@ -586,9 +593,12 @@ void PBRApplication::cleanup() {
     vkDestroyDescriptorPool(device, descriptorPool, nullptr);
 
     vkDestroyDescriptorPool(device, pointShadowDescriptorPool, nullptr);
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        vkDestroyBuffer(device, pointShadowUniformBuffers[i], nullptr);
-        vkFreeMemory(device, pointShadowUniformBuffersMemory[i], nullptr);
+    
+    for (size_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++) {
+        for (int i = 0; i < MAX_LIGHTS; i++) {
+            vkDestroyBuffer(device, pointShadowUniformBuffers[f][i], nullptr);
+            vkFreeMemory(device, pointShadowUniformBuffersMemory[f][i], nullptr);
+        }
     }
 
     dummyTexture.reset();
@@ -618,7 +628,6 @@ void PBRApplication::cleanup() {
         vkDestroyFence(device, inFlightFences[i], nullptr);
     }
 
-    vkDestroyFramebuffer(device, pointShadowFramebuffer, nullptr);
     vkDestroyPipeline(device, pointShadowPipeline, nullptr);
     vkDestroyPipelineLayout(device, pointShadowPipelineLayout, nullptr);
     vkDestroyDescriptorSetLayout(device, pointShadowDescriptorSetLayout, nullptr);
@@ -949,7 +958,7 @@ void PBRApplication::createDescriptorSetLayout() {
 
     VkDescriptorSetLayoutBinding shadowLayoutBinding{};
     shadowLayoutBinding.binding = 9;
-    shadowLayoutBinding.descriptorCount = 1;
+    shadowLayoutBinding.descriptorCount = MAX_LIGHTS;
     shadowLayoutBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     shadowLayoutBinding.pImmutableSamplers = nullptr;
     shadowLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -1032,7 +1041,17 @@ void PBRApplication::createDescriptorSets() {
     VkDescriptorImageInfo irradianceInfo = { irradianceCubeSampler, irradianceCubeImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo prefilterInfo = { prefilterCubeSampler, prefilterCubeImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkDescriptorImageInfo brdfInfo = { brdfLUTSampler, brdfLUTImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo shadowInfo = { pointShadowSampler, pointShadowImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+
+    // =================================================================
+    // 【修改点 1】准备阴影资源数组 (Array of Samplers)
+    // =================================================================
+    // 我们需要一个数组来存放 4 个 ImageInfo，供 descriptorWrites[8] 使用
+    std::array<VkDescriptorImageInfo, MAX_LIGHTS> shadowInfos{};
+    for (int i = 0; i < MAX_LIGHTS; ++i) {
+        shadowInfos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        shadowInfos[i].imageView = pointShadowImageViews[i]; // 使用 View 数组
+        shadowInfos[i].sampler = pointShadowSampler;         // 共用采样器
+    }
 
     // 填充全局 Set
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
@@ -1089,7 +1108,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[4].descriptorCount = 1;
         descriptorWrites[4].pImageInfo = &aoInfo;
 
-        // 6,7,8,9: IBL & Shadow
+        // 6: Irradiance
         descriptorWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[5].dstSet = descriptorSets[i];
         descriptorWrites[5].dstBinding = 6;
@@ -1097,6 +1116,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[5].descriptorCount = 1;
         descriptorWrites[5].pImageInfo = &irradianceInfo;
 
+        // 7: Prefilter
         descriptorWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[6].dstSet = descriptorSets[i];
         descriptorWrites[6].dstBinding = 7;
@@ -1104,6 +1124,7 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[6].descriptorCount = 1;
         descriptorWrites[6].pImageInfo = &prefilterInfo;
 
+        // 8: BRDF
         descriptorWrites[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[7].dstSet = descriptorSets[i];
         descriptorWrites[7].dstBinding = 8;
@@ -1111,12 +1132,17 @@ void PBRApplication::createDescriptorSets() {
         descriptorWrites[7].descriptorCount = 1;
         descriptorWrites[7].pImageInfo = &brdfInfo;
 
+        // =================================================================
+        // 【修改点 2】Binding 9: 阴影贴图数组 (全局 Set)
+        // =================================================================
         descriptorWrites[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[8].dstSet = descriptorSets[i];
         descriptorWrites[8].dstBinding = 9;
         descriptorWrites[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        descriptorWrites[8].descriptorCount = 1;
-        descriptorWrites[8].pImageInfo = &shadowInfo;
+        // Count 必须是 4
+        descriptorWrites[8].descriptorCount = static_cast<uint32_t>(MAX_LIGHTS);
+        // 指向我们的数组数据
+        descriptorWrites[8].pImageInfo = shadowInfos.data();
 
         vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
     }
@@ -1147,7 +1173,7 @@ void PBRApplication::createDescriptorSets() {
 
             std::array<VkWriteDescriptorSet, 9> matWrites{};
 
-            // 0: UBO (共享全局 UBO)
+            // 0: UBO
             matWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             matWrites[0].dstSet = mat.descriptorSets[i];
             matWrites[0].dstBinding = 0;
@@ -1187,7 +1213,7 @@ void PBRApplication::createDescriptorSets() {
             matWrites[4].descriptorCount = 1;
             matWrites[4].pImageInfo = &matAO;
 
-            // 6,7,8,9: IBL & Shadow (共享全局资源)
+            // 6: Irradiance
             matWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             matWrites[5].dstSet = mat.descriptorSets[i];
             matWrites[5].dstBinding = 6;
@@ -1195,6 +1221,7 @@ void PBRApplication::createDescriptorSets() {
             matWrites[5].descriptorCount = 1;
             matWrites[5].pImageInfo = &irradianceInfo;
 
+            // 7: Prefilter
             matWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             matWrites[6].dstSet = mat.descriptorSets[i];
             matWrites[6].dstBinding = 7;
@@ -1202,6 +1229,7 @@ void PBRApplication::createDescriptorSets() {
             matWrites[6].descriptorCount = 1;
             matWrites[6].pImageInfo = &prefilterInfo;
 
+            // 8: BRDF
             matWrites[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             matWrites[7].dstSet = mat.descriptorSets[i];
             matWrites[7].dstBinding = 8;
@@ -1209,12 +1237,15 @@ void PBRApplication::createDescriptorSets() {
             matWrites[7].descriptorCount = 1;
             matWrites[7].pImageInfo = &brdfInfo;
 
+            // =================================================================
+            // 【修改点 3】Binding 9: 阴影贴图数组 (材质 Set)
+            // =================================================================
             matWrites[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             matWrites[8].dstSet = mat.descriptorSets[i];
             matWrites[8].dstBinding = 9;
             matWrites[8].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            matWrites[8].descriptorCount = 1;
-            matWrites[8].pImageInfo = &shadowInfo;
+            matWrites[8].descriptorCount = static_cast<uint32_t>(MAX_LIGHTS);
+            matWrites[8].pImageInfo = shadowInfos.data(); // 同样指向这个数组
 
             vkUpdateDescriptorSets(device, static_cast<uint32_t>(matWrites.size()), matWrites.data(), 0, nullptr);
         }
@@ -1483,14 +1514,16 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
     // ========================================================================
     // 1. Shadow Map Pass (渲染阴影深度)
     // ========================================================================
-    {
+    for (int i = 0; i < MAX_LIGHTS; i++) {
         VkRenderPassBeginInfo shadowPassInfo{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
         shadowPassInfo.renderPass = pointShadowRenderPass;
-        shadowPassInfo.framebuffer = pointShadowFramebuffer;
+
+        // 【关键】绑定当前光源的 Framebuffer
+        shadowPassInfo.framebuffer = pointShadowFramebuffers[i];
+
         shadowPassInfo.renderArea.offset = { 0, 0 };
         shadowPassInfo.renderArea.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM };
 
-        // 清除值：Color (R32) 清为 1.0 (最大距离), Depth 清为 1.0
         std::array<VkClearValue, 2> clearValues{};
         clearValues[0].color = { 1.0f, 1.0f, 1.0f, 1.0f };
         clearValues[1].depthStencil = { 1.0f, 0 };
@@ -1500,13 +1533,10 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
 
         vkCmdBeginRenderPass(commandBuffer, &shadowPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 
-        // 绑定阴影管线
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pointShadowPipeline);
 
-        // 【关键修复 1】必须设置 Viewport 和 Scissor
+        // 设置 Viewport (每次都设一下比较安全)
         VkViewport viewport{};
-        viewport.x = 0.0f;
-        viewport.y = 0.0f;
         viewport.width = (float)POINT_SHADOW_DIM;
         viewport.height = (float)POINT_SHADOW_DIM;
         viewport.minDepth = 0.0f;
@@ -1514,29 +1544,25 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
         vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 
         VkRect2D scissor{};
-        scissor.offset = { 0, 0 };
         scissor.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM };
         vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-        // 绑定阴影全局描述符集 (Set 0: UBO - 6 Matrices)
+        // 【关键】绑定当前光源的 Descriptor Set (包含对应的 UBO 矩阵)
         vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            pointShadowPipelineLayout, 0, 1, &pointShadowDescriptorSets[currentFrame], 0, nullptr);
+            pointShadowPipelineLayout, 0, 1,
+            &pointShadowDescriptorSets[currentFrame][i], // 使用 [frame][light_index]
+            0, nullptr);
 
-        // 绑定顶点缓冲 (全局的大 Buffer)
+        // 绑定顶点缓冲
         VkBuffer vertexBuffers[] = { vertexBuffer };
         VkDeviceSize offsets[] = { 0 };
         vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
         vkCmdBindIndexBuffer(commandBuffer, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
-        // 【关键修复 2】遍历节点树进行递归绘制阴影
         glm::mat4 rootTransform = glm::mat4(1.0f);
 
-        // 如果你的模型（如 Viking Room）需要旋转，请在这里对 rootTransform 操作
-        // rootTransform = glm::rotate(rootTransform, glm::radians(225.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        // rootTransform = glm::rotate(rootTransform, glm::radians(-90.0f), glm::vec3(1.0f, 0.0f, 0.0f));
-
+        // 绘制场景
         for (Node* node : nodes) {
-            // 参数: layout=pointShadowPipelineLayout, bindMaterials=false
             drawNode(commandBuffer, node, rootTransform, pointShadowPipelineLayout, false);
         }
 
@@ -2932,108 +2958,117 @@ void PBRApplication::createPointShadowResources() {
     VkFormat colorFormat = VK_FORMAT_R32_SFLOAT; // 用于存储线性距离
     VkFormat depthFormat = findDepthFormat();      // 用于深度测试
 
-    // =========================================================================
-    // A. 创建 Color Cubemap (R32) - 这就是我们的 Shadow Map
-    // =========================================================================
-    {
-        VkImageCreateInfo imageCI{};
-        imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imageCI.imageType = VK_IMAGE_TYPE_2D;
-        imageCI.format = colorFormat;
-        imageCI.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM, 1 };
-        imageCI.mipLevels = 1;
-        imageCI.arrayLayers = 6; // Cubemap 必须是 6 层
-        imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
-        imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
-        // Usage: 
-        // - COLOR_ATTACHMENT: 我们要渲染到它
-        // - SAMPLED: 我们要在 PBR Shader 中采样它
-        imageCI.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; // 标记为 Cubemap
-        imageCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // 循环为每个光源创建独立的资源
+    for (int i = 0; i < MAX_LIGHTS; i++) {
 
-        if (vkCreateImage(device, &imageCI, nullptr, &pointShadowImage) != VK_SUCCESS) {
-            throw std::runtime_error("failed to create point shadow image!");
+        // =========================================================================
+        // A. 创建 Color Cubemap (R32) - 这就是我们的 Shadow Map
+        // =========================================================================
+        {
+            VkImageCreateInfo imageCI{};
+            imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            imageCI.imageType = VK_IMAGE_TYPE_2D;
+            imageCI.format = colorFormat;
+            imageCI.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM, 1 };
+            imageCI.mipLevels = 1;
+            imageCI.arrayLayers = 6; // Cubemap 必须是 6 层
+            imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+            imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+            // Usage: 
+            // - COLOR_ATTACHMENT: 我们要渲染到它
+            // - SAMPLED: 我们要在 PBR Shader 中采样它
+            imageCI.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; // 标记为 Cubemap
+            imageCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+            // 【修改点】使用数组 pointShadowImages[i]
+            if (vkCreateImage(device, &imageCI, nullptr, &pointShadowImages[i]) != VK_SUCCESS) {
+                throw std::runtime_error("failed to create point shadow image!");
+            }
+
+            // 分配内存
+            VkMemoryRequirements memReqs;
+            vkGetImageMemoryRequirements(device, pointShadowImages[i], &memReqs);
+            VkMemoryAllocateInfo memAllocInfo{};
+            memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            memAllocInfo.allocationSize = memReqs.size;
+            memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+            // 【修改点】使用数组 pointShadowImagesMemory[i]
+            if (vkAllocateMemory(device, &memAllocInfo, nullptr, &pointShadowImagesMemory[i]) != VK_SUCCESS) {
+                throw std::runtime_error("failed to allocate point shadow image memory!");
+            }
+            vkBindImageMemory(device, pointShadowImages[i], pointShadowImagesMemory[i], 0);
+
+            // 创建 View (用于 Shader 采样)
+            VkImageViewCreateInfo viewCI{};
+            viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE; // 这是一个 Cubemap View
+            viewCI.format = colorFormat;
+            viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6 };
+            viewCI.image = pointShadowImages[i]; // 【修改点】绑定对应的 Image
+
+            // 【修改点】使用数组 pointShadowImageViews[i]
+            if (vkCreateImageView(device, &viewCI, nullptr, &pointShadowImageViews[i]) != VK_SUCCESS) {
+                throw std::runtime_error("failed to create point shadow image view!");
+            }
         }
 
-        // 分配内存
-        VkMemoryRequirements memReqs;
-        vkGetImageMemoryRequirements(device, pointShadowImage, &memReqs);
-        VkMemoryAllocateInfo memAllocInfo{};
-        memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        memAllocInfo.allocationSize = memReqs.size;
-        memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        // =========================================================================
+        // B. 创建 Depth Cubemap (D32) - 用于渲染时的深度测试
+        // =========================================================================
+        {
+            VkImageCreateInfo imageCI{};
+            imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            imageCI.imageType = VK_IMAGE_TYPE_2D;
+            imageCI.format = depthFormat;
+            imageCI.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM, 1 };
+            imageCI.mipLevels = 1;
+            imageCI.arrayLayers = 6; // 必须匹配 Color Attachment 的层数
+            imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
+            imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+            // Usage: DEPTH_STENCIL_ATTACHMENT
+            imageCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            imageCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-        if (vkAllocateMemory(device, &memAllocInfo, nullptr, &pointShadowImageMemory) != VK_SUCCESS) {
-            throw std::runtime_error("failed to allocate point shadow image memory!");
-        }
-        vkBindImageMemory(device, pointShadowImage, pointShadowImageMemory, 0);
+            // 【修改点】使用数组 pointShadowDepthImages[i]
+            if (vkCreateImage(device, &imageCI, nullptr, &pointShadowDepthImages[i]) != VK_SUCCESS) {
+                throw std::runtime_error("failed to create point shadow depth image!");
+            }
 
-        // 创建 View (用于 Shader 采样)
-        VkImageViewCreateInfo viewCI{};
-        viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE; // 这是一个 Cubemap View
-        viewCI.format = colorFormat;
-        viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 6 };
-        viewCI.image = pointShadowImage;
+            VkMemoryRequirements memReqs;
+            vkGetImageMemoryRequirements(device, pointShadowDepthImages[i], &memReqs);
+            VkMemoryAllocateInfo memAllocInfo{};
+            memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            memAllocInfo.allocationSize = memReqs.size;
+            memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        if (vkCreateImageView(device, &viewCI, nullptr, &pointShadowImageView) != VK_SUCCESS) {
-            throw std::runtime_error("failed to create point shadow image view!");
+            // 【修改点】使用数组 pointShadowDepthImagesMemory[i]
+            if (vkAllocateMemory(device, &memAllocInfo, nullptr, &pointShadowDepthImagesMemory[i]) != VK_SUCCESS) {
+                throw std::runtime_error("failed to allocate point shadow depth image memory!");
+            }
+            vkBindImageMemory(device, pointShadowDepthImages[i], pointShadowDepthImagesMemory[i], 0);
+
+            // 创建 View (用于 Framebuffer 绑定)
+            VkImageViewCreateInfo viewCI{};
+            viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+            viewCI.format = depthFormat;
+            viewCI.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 6 };
+            viewCI.image = pointShadowDepthImages[i]; // 【修改点】
+
+            // 【修改点】使用数组 pointShadowDepthImageViews[i]
+            if (vkCreateImageView(device, &viewCI, nullptr, &pointShadowDepthImageViews[i]) != VK_SUCCESS) {
+                throw std::runtime_error("failed to create point shadow depth image view!");
+            }
         }
     }
 
     // =========================================================================
-    // B. 创建 Depth Cubemap (D32) - 用于渲染时的深度测试
-    // =========================================================================
-    {
-        VkImageCreateInfo imageCI{};
-        imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        imageCI.imageType = VK_IMAGE_TYPE_2D;
-        imageCI.format = depthFormat;
-        imageCI.extent = { POINT_SHADOW_DIM, POINT_SHADOW_DIM, 1 };
-        imageCI.mipLevels = 1;
-        imageCI.arrayLayers = 6; // 必须匹配 Color Attachment 的层数
-        imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
-        imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
-        // Usage: DEPTH_STENCIL_ATTACHMENT
-        // 不需要 SAMPLED，因为我们不采样它，只用它来做 Z-Test
-        imageCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-        imageCI.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-        imageCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        imageCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        if (vkCreateImage(device, &imageCI, nullptr, &pointShadowDepthImage) != VK_SUCCESS) {
-            throw std::runtime_error("failed to create point shadow depth image!");
-        }
-
-        VkMemoryRequirements memReqs;
-        vkGetImageMemoryRequirements(device, pointShadowDepthImage, &memReqs);
-        VkMemoryAllocateInfo memAllocInfo{};
-        memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        memAllocInfo.allocationSize = memReqs.size;
-        memAllocInfo.memoryTypeIndex = findMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-        if (vkAllocateMemory(device, &memAllocInfo, nullptr, &pointShadowDepthImageMemory) != VK_SUCCESS) {
-            throw std::runtime_error("failed to allocate point shadow depth image memory!");
-        }
-        vkBindImageMemory(device, pointShadowDepthImage, pointShadowDepthImageMemory, 0);
-
-        // 创建 View (用于 Framebuffer 绑定)
-        VkImageViewCreateInfo viewCI{};
-        viewCI.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewCI.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-        viewCI.format = depthFormat;
-        viewCI.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 6 };
-        viewCI.image = pointShadowDepthImage;
-
-        if (vkCreateImageView(device, &viewCI, nullptr, &pointShadowDepthImageView) != VK_SUCCESS) {
-            throw std::runtime_error("failed to create point shadow depth image view!");
-        }
-    }
-
-    // =========================================================================
-    // C. 创建 Sampler
+    // C. 创建 Sampler (全局共享，无需数组，保持不变)
     // =========================================================================
     {
         VkSamplerCreateInfo samplerCI{};
@@ -3041,7 +3076,7 @@ void PBRApplication::createPointShadowResources() {
         samplerCI.magFilter = VK_FILTER_LINEAR;
         samplerCI.minFilter = VK_FILTER_LINEAR;
         samplerCI.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        // Cubemap 采样使用 Clamp to Edge 即可，方向向量会自动处理
+        // Cubemap 采样使用 Clamp to Edge 即可
         samplerCI.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         samplerCI.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         samplerCI.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -3050,10 +3085,6 @@ void PBRApplication::createPointShadowResources() {
         samplerCI.minLod = 0.0f;
         samplerCI.maxLod = 1.0f;
         samplerCI.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-
-        // 注意：因为我们手动在 Shader 里比较距离（软阴影/PCF），
-        // 所以这里不需要开启 compareEnable (Shadow Sampler)。
-        // 也就是不使用硬件 PCF，而是手动实现更灵活的 PCF。
 
         if (vkCreateSampler(device, &samplerCI, nullptr, &pointShadowSampler) != VK_SUCCESS) {
             throw std::runtime_error("failed to create point shadow sampler!");
@@ -3129,21 +3160,23 @@ void PBRApplication::createPointShadowRenderPass() {
 }
 
 void PBRApplication::createPointShadowFramebuffer() {
-    std::array<VkImageView, 2> attachments = {
-        pointShadowImageView,      // R32 Color
-        pointShadowDepthImageView  // D32 Depth
-    };
+    for (int i = 0; i < MAX_LIGHTS; i++) {
+        std::array<VkImageView, 2> attachments = {
+            pointShadowImageViews[i],      // Color
+            pointShadowDepthImageViews[i]  // Depth
+        };
 
-    VkFramebufferCreateInfo framebufferInfo{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
-    framebufferInfo.renderPass = pointShadowRenderPass;
-    framebufferInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
-    framebufferInfo.pAttachments = attachments.data();
-    framebufferInfo.width = POINT_SHADOW_DIM;
-    framebufferInfo.height = POINT_SHADOW_DIM;
-    framebufferInfo.layers = 6; // 【关键】这里必须是 6，配合 Geometry Shader 使用
+        VkFramebufferCreateInfo framebufferInfo{ VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        framebufferInfo.renderPass = pointShadowRenderPass; // 共用 RenderPass
+        framebufferInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
+        framebufferInfo.pAttachments = attachments.data();
+        framebufferInfo.width = POINT_SHADOW_DIM;
+        framebufferInfo.height = POINT_SHADOW_DIM;
+        framebufferInfo.layers = 6;
 
-    if (vkCreateFramebuffer(device, &framebufferInfo, nullptr, &pointShadowFramebuffer) != VK_SUCCESS) {
-        throw std::runtime_error("failed to create point shadow framebuffer!");
+        if (vkCreateFramebuffer(device, &framebufferInfo, nullptr, &pointShadowFramebuffers[i]) != VK_SUCCESS) {
+            throw std::runtime_error("failed to create point shadow framebuffer!");
+        }
     }
 }
 
@@ -3279,30 +3312,36 @@ void PBRApplication::createPointShadowPipeline() {
 void PBRApplication::createPointShadowUniformBuffers() {
     VkDeviceSize bufferSize = sizeof(ShadowUniforms);
 
+    // Resize vectors
     pointShadowUniformBuffers.resize(MAX_FRAMES_IN_FLIGHT);
     pointShadowUniformBuffersMemory.resize(MAX_FRAMES_IN_FLIGHT);
     pointShadowUniformBuffersMapped.resize(MAX_FRAMES_IN_FLIGHT);
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        createBuffer(bufferSize,
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            pointShadowUniformBuffers[i],
-            pointShadowUniformBuffersMemory[i]);
+    for (size_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++) {
+        for (int i = 0; i < MAX_LIGHTS; i++) {
+            createBuffer(bufferSize,
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                pointShadowUniformBuffers[f][i],
+                pointShadowUniformBuffersMemory[f][i]);
 
-        vkMapMemory(device, pointShadowUniformBuffersMemory[i], 0, bufferSize, 0, &pointShadowUniformBuffersMapped[i]);
+            vkMapMemory(device, pointShadowUniformBuffersMemory[f][i], 0, bufferSize, 0, &pointShadowUniformBuffersMapped[f][i]);
+        }
     }
 }
 
 void PBRApplication::createPointShadowDescriptorPool() {
+    // MAX_FRAMES * MAX_LIGHTS
+    uint32_t count = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT * MAX_LIGHTS);
+
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    poolSize.descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+    poolSize.descriptorCount = count;
 
     VkDescriptorPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+    poolInfo.maxSets = count; // 重要：最大集合数也要增加
 
     if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &pointShadowDescriptorPool) != VK_SUCCESS) {
         throw std::runtime_error("failed to create point shadow descriptor pool!");
@@ -3310,76 +3349,69 @@ void PBRApplication::createPointShadowDescriptorPool() {
 }
 
 void PBRApplication::createPointShadowDescriptorSets() {
-    std::vector<VkDescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, pointShadowDescriptorSetLayout);
+    // 总共需要的 Sets 数量
+    uint32_t totalSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT * MAX_LIGHTS);
+    std::vector<VkDescriptorSetLayout> layouts(totalSets, pointShadowDescriptorSetLayout);
 
     VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     allocInfo.descriptorPool = pointShadowDescriptorPool;
-    allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+    allocInfo.descriptorSetCount = totalSets;
     allocInfo.pSetLayouts = layouts.data();
 
-    pointShadowDescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
-    if (vkAllocateDescriptorSets(device, &allocInfo, pointShadowDescriptorSets.data()) != VK_SUCCESS) {
+    // 临时扁平数组用于分配
+    std::vector<VkDescriptorSet> flatSets(totalSets);
+    if (vkAllocateDescriptorSets(device, &allocInfo, flatSets.data()) != VK_SUCCESS) {
         throw std::runtime_error("failed to allocate point shadow descriptor sets!");
     }
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
-        VkDescriptorBufferInfo bufferInfo{};
-        bufferInfo.buffer = pointShadowUniformBuffers[i];
-        bufferInfo.offset = 0;
-        bufferInfo.range = sizeof(ShadowUniforms);
+    // 分配回二维数组并更新
+    pointShadowDescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+    for (size_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++) {
+        for (int i = 0; i < MAX_LIGHTS; i++) {
+            pointShadowDescriptorSets[f][i] = flatSets[f * MAX_LIGHTS + i];
 
-        VkWriteDescriptorSet descriptorWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-        descriptorWrite.dstSet = pointShadowDescriptorSets[i];
-        descriptorWrite.dstBinding = 0; // 对应 Shader binding = 0
-        descriptorWrite.dstArrayElement = 0;
-        descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        descriptorWrite.descriptorCount = 1;
-        descriptorWrite.pBufferInfo = &bufferInfo;
+            VkDescriptorBufferInfo bufferInfo{};
+            bufferInfo.buffer = pointShadowUniformBuffers[f][i];
+            bufferInfo.offset = 0;
+            bufferInfo.range = sizeof(ShadowUniforms);
 
-        vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+            VkWriteDescriptorSet descriptorWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            descriptorWrite.dstSet = pointShadowDescriptorSets[f][i];
+            descriptorWrite.dstBinding = 0;
+            descriptorWrite.dstArrayElement = 0;
+            descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            descriptorWrite.descriptorCount = 1;
+            descriptorWrite.pBufferInfo = &bufferInfo;
+
+            vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
+        }
     }
 }
 
 void PBRApplication::updatePointShadowUniformBuffer(uint32_t currentImage) {
-    ShadowUniforms ubo{};
+    // 遍历所有光源
+    for (int i = 0; i < MAX_LIGHTS; i++) {
+        ShadowUniforms ubo{};
 
-    // 1. 获取光源信息
-    // 假设使用第一个点光源产生阴影
-    glm::vec3 lightPos = glm::vec3(pointLightPositions[0]);
-    float farPlane = 25.0f; // 阴影的最远距离，需与场景大小匹配
+        // 使用当前遍历到的光源位置
+        glm::vec3 lightPos = glm::vec3(pointLightPositions[i]);
+        float farPlane = 25.0f;
 
-    std::cout << "Light Position: (" << lightPos.x << ", " << lightPos.y << ", " << lightPos.z << ")" << std::endl;
+        ubo.lightPos = glm::vec4(lightPos, farPlane);
 
-    ubo.lightPos = glm::vec4(lightPos, farPlane);
+        glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, farPlane);
+        shadowProj[1][1] *= -1;
 
-    // 2. 计算投影矩阵
-    // FOV = 90度，宽高比 = 1.0 (因为 Cubemap 面是正方形)，Near = 0.1
-    glm::mat4 shadowProj = glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, farPlane);
+        ubo.shadowMatrices[0] = shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0, 0.0, 0.0), glm::vec3(0.0, -1.0, 0.0));
+        ubo.shadowMatrices[1] = shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(-1.0, 0.0, 0.0), glm::vec3(0.0, -1.0, 0.0));
+        ubo.shadowMatrices[2] = shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, -1.0, 0.0), glm::vec3(0.0, 0.0, -1.0));
+        ubo.shadowMatrices[3] = shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, 1.0, 0.0), glm::vec3(0.0, 0.0, 1.0));
+        ubo.shadowMatrices[4] = shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, 0.0, 1.0), glm::vec3(0.0, -1.0, 0.0));
+        ubo.shadowMatrices[5] = shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, 0.0, -1.0), glm::vec3(0.0, -1.0, 0.0));
 
-    // 【关键】Vulkan 的 Y 轴与 OpenGL 相反。
-    // 如果直接用 GLM 的 perspective，渲染出来的图像是倒的。
-    // 通常我们会在主渲染管线里 `proj[1][1] *= -1`。
-    // 但在 Cubemap 渲染中，为了让 sampling 逻辑符合标准，我们直接让 Y 轴翻转。
-    shadowProj[1][1] *= -1;
-
-    // 3. 计算 6 个面的视图矩阵
-    // 顺序必须严格遵守 Cubemap 标准：+X, -X, +Y, -Y, +Z, -Z
-    std::vector<glm::mat4> shadowTransforms;
-    shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(1.0, 0.0, 0.0), glm::vec3(0.0, -1.0, 0.0)));
-    shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(-1.0, 0.0, 0.0), glm::vec3(0.0, -1.0, 0.0)));
-    shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, -1.0, 0.0), glm::vec3(0.0, 0.0, -1.0))); // -Y 方向 Top
-    shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, 1.0, 0.0), glm::vec3(0.0, 0.0, 1.0))); // +Y 方向 Bottom
-    shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, 0.0, 1.0), glm::vec3(0.0, -1.0, 0.0)));
-    shadowTransforms.push_back(shadowProj * glm::lookAt(lightPos, lightPos + glm::vec3(0.0, 0.0, -1.0), glm::vec3(0.0, -1.0, 0.0)));
-
-    // 4. 填入数据
-    for (int i = 0; i < 6; ++i) {
-        ubo.shadowMatrices[i] = shadowTransforms[i];
-        glm::mat4 matrix = ubo.shadowMatrices[i];
+        // 写入对应索引的 Buffer
+        memcpy(pointShadowUniformBuffersMapped[currentImage][i], &ubo, sizeof(ubo));
     }
-
-    // 5. 拷贝到显存
-    memcpy(pointShadowUniformBuffersMapped[currentImage], &ubo, sizeof(ubo));
 }
 
 void PBRApplication::loadNode(const tinygltf::Node& inputNode, const tinygltf::Model& inputModel, Node* parentNode, std::vector<uint32_t>& indexBuffer, std::vector<Vertex>& vertexBuffer) {

@@ -1,5 +1,13 @@
 #version 450
 
+vec3 gridSamplingDisk[20] = vec3[](
+   vec3(1, 1, 1), vec3(1, -1, 1), vec3(-1, -1, 1), vec3(-1, 1, 1),
+   vec3(1, 1, -1), vec3(1, -1, -1), vec3(-1, -1, -1), vec3(-1, 1, -1),
+   vec3(1, 1, 0), vec3(1, -1, 0), vec3(-1, -1, 0), vec3(-1, 1, 0),
+   vec3(1, 0, 1), vec3(-1, 0, 1), vec3(1, 0, -1), vec3(-1, 0, -1),
+   vec3(0, 1, 1), vec3(0, -1, 1), vec3(0, -1, -1), vec3(0, 1, -1)
+);
+
 // 从顶点着色器接收的数据
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inColor;
@@ -43,7 +51,7 @@ layout(binding = 5) uniform sampler2D aoMap;
 layout(binding = 6) uniform samplerCube irradianceMap;
 layout(binding = 7) uniform samplerCube prefilterMap;
 layout(binding = 8) uniform sampler2D brdfLUT;
-layout(binding = 9) uniform samplerCube shadowMap;
+layout(binding = 9) uniform samplerCube shadowMaps[4];
 
 layout(push_constant) uniform PushConsts {
     mat4 model;
@@ -141,28 +149,41 @@ vec3 calcPointLight(PointLight light, vec3 N, vec3 V, vec3 F0, vec3 albedo, floa
     return (kD * albedo / PI + specular) * radiance * NdotL;
 }
 
-float ShadowCalculation(vec3 fragPos, vec3 lightPos)
+float ShadowCalculation(vec3 fragPos, vec3 lightPos, float far_plane, samplerCube shadowMap)
 {
-    // 1. 获取从光源指向片元的向量
+    // 1. 计算从光源指向片元的向量
     vec3 fragToLight = fragPos - lightPos;
     
-    // 2. 获取当前片元的线性距离
+    // 2. 获取当前片元距离光源的线性距离
     float currentDepth = length(fragToLight);
     
-    // 3. 采样 Shadow Map (Cubemap)
-    // 注意：我们在生成 Shadow Map 时存的是归一化距离 (dist / FAR_PLANE)
-    // 所以采样出来的也是 [0, 1] 范围
-    float closestDepth = texture(shadowMap, fragToLight).r;
+    // 3. PCF 核心参数
+    float shadow = 0.0;
+    float bias = 0.15; // 基础 Bias，防止 Shadow Acne
+    int samples = 20;  // 采样次数，与数组大小一致
     
-    // 4. 将采样值还原为世界距离
-    closestDepth *= FAR_PLANE;
+    // 4. 根据距离动态调整采样半径 (可选优化)
+    // 离相机越远，模糊半径可以适当减小，或者固定为 0.05
+    float viewDistance = length(ubo.camPos - fragPos); // inCamPos 是相机位置 UBO
+    // diskRadius 控制软阴影的“虚化”程度
+    float diskRadius = (1.0 + (viewDistance / far_plane)) / 25.0 * 2.0; 
     
-    // 5. 加上一个 Bias 防止阴影粉刺
-    float bias = 0.05; 
-    float shadow = (currentDepth - bias) > closestDepth ? 1.0 : 0.0;
+    // 5. PCF 循环采样
+    for(int i = 0; i < samples; ++i)
+    {
+        // 在原方向上加上偏移量进行采样
+        float closestDepth = texture(shadowMap, fragToLight + gridSamplingDisk[i] * diskRadius).r;
+        
+        // 还原为线性距离 (因为 shadow map 里存的是 [0,1])
+        closestDepth *= far_plane;
+        
+        // 比较深度
+        if(currentDepth - bias > closestDepth)
+            shadow += 1.0;
+    }
     
-    // 6. 简单的 PCF (可选，为了演示先不做复杂采样)
-    // 这里如果看起来边缘太硬，可以后续加 PCF
+    // 6. 取平均值 (0.0 = 没阴影, 1.0 = 全黑)
+    shadow /= float(samples);
     
     return shadow;
 }
@@ -224,19 +245,18 @@ void main() {
     // --- 光照计算 (目前仅计算 1 个点光源) ---
     vec3 Lo = vec3(0.0);
 
-    float shadow = ShadowCalculation(inWorldPos, ubo.lights[0].position.xyz);
-
-
     for(int i = 0; i < 4; ++i) {
-        vec3 L = normalize(ubo.lights[i].position.xyz - inWorldPos);
-        if (i == 0) {
-            Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness) * (1.0 - shadow);
-        } else {
-            // 其他光源暂时不产生阴影
-            Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
-        }
+        // 1. 动态获取当前光源的阴影
+        // 参数说明：
+        // - lightPos: 当前遍历到的光源位置
+        // - shadowMap: 对应的阴影贴图 (shadowMaps[i])
+        float shadow = ShadowCalculation(inWorldPos, ubo.lights[i].position.xyz, 25.0, shadowMaps[i]);
         
-        // Lo += calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
+        // 2. 计算光照贡献
+        vec3 lightContribution = calcPointLight(ubo.lights[i], N, V, F0, albedo, metallic, roughness);
+        
+        // 3. 应用阴影 (1.0 - shadow)
+        Lo += lightContribution * (1.0 - shadow);
     }
 
     vec3 ambient = vec3(0.0);
