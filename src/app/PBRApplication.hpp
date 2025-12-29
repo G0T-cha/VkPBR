@@ -16,6 +16,12 @@
 
 struct Node;
 
+enum AlphaMode {
+    ALPHAMODE_OPAQUE, // 不透明 (车身)
+    ALPHAMODE_MASK,   // 镂空 (树叶)
+    ALPHAMODE_BLEND   // 半透明 (玻璃)
+};
+
 struct PBRMaterial {
     std::string name;
 
@@ -40,6 +46,8 @@ struct PBRMaterial {
     // 对应的描述符集 (每帧一个，用于绑定到 Shader)
     // 注意：需要根据你的 MAX_FRAMES_IN_FLIGHT 调整，这里简化为一个成员，实际可能需要 std::vector
     std::vector<VkDescriptorSet> descriptorSets;
+
+    AlphaMode alphaMode = ALPHAMODE_OPAQUE;
 };
 
 // 2. 图元 (Primitive): 渲染的最小单元
@@ -98,7 +106,7 @@ public:
         {1.0f, 1.0f, 1.0f}
     };
     glm::vec4 pointLightPositions[4]{};
-    bool pointLightOn[4] = { true, false, false, false };
+    bool pointLightOn[4] = { false, false, false, true };
 
     bool useAlbedoMap = true;
     bool useNormalMap = false;
@@ -106,7 +114,7 @@ public:
     bool useRoughnessMap = false;
     bool useAoMap = false;
     bool autoRotate = false; 
-    bool showSkybox = false;
+    bool showSkybox = true;
     bool useIBLLighting = true;
 
     char texturePathBuffer[256] = "textures/viking_room.png";
@@ -332,7 +340,7 @@ private:
     void loadGLTFFile(std::string filename);
     void loadGLTFMaterials(const tinygltf::Model& model);
     void createMaterialDescriptorSets(PBRMaterial& mat);
-    void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials);
+    void drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials, uint32_t firstSet = 0, int renderMode = 0);
 
     void reloadMaterialTexture(PBRMaterial& mat, Texture*& texPtr, std::string path, int binding);
 

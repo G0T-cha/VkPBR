@@ -1,6 +1,7 @@
 #version 450
 
 layout(location = 0) in vec3 inPos;
+layout(location = 2) in vec2 inTexCoord;
 
 // 使用 PushConstant 传递模型矩阵，这与你现有的 PBR 渲染逻辑一致
 layout(push_constant) uniform PushConsts {

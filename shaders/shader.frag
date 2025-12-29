@@ -166,7 +166,7 @@ float ShadowCalculation(vec3 fragPos, vec3 lightPos, float far_plane, samplerCub
     // 离相机越远，模糊半径可以适当减小，或者固定为 0.05
     float viewDistance = length(ubo.camPos - fragPos); // inCamPos 是相机位置 UBO
     // diskRadius 控制软阴影的“虚化”程度
-    float diskRadius = (1.0 + (viewDistance / far_plane)) / 25.0 * 2.0; 
+    float diskRadius = (1.0 + (viewDistance / far_plane)) / 75.0; 
     
     // 5. PCF 循环采样
     for(int i = 0; i < samples; ++i)
@@ -191,6 +191,13 @@ float ShadowCalculation(vec3 fragPos, vec3 lightPos, float far_plane, samplerCub
 void main() {
     // 1. Albedo (基础颜色)
     vec4 albedoSample = texture(albedoMap, inTexCoord);
+
+    float alpha = albedoSample.a* pushConsts.baseColorFactor.a;
+
+    if (albedoSample.a < 0.05) {
+        discard;
+    }
+
     // 如果开关打开，用贴图；否则用白色(或其他默认色)
     vec3 albedo = (ubo.useAlbedoMap == 1) ? pow(albedoSample.rgb, vec3(2.2)) : vec3(1.0); 
 
@@ -302,6 +309,6 @@ void main() {
     // --- Gamma 校正 ---
     color = pow(color, vec3(1.0/2.2)); 
 
-    outColor = vec4(color, 1.0);
+    outColor = vec4(color, alpha);
     //outColor = vec4(1.0, 1.0 ,0.0, 1.0);
 }

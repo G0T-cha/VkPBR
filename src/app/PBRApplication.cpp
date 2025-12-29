@@ -56,6 +56,9 @@ void PBRApplication::initVulkan() {
     swapChainObj->create();
     swapChainObj->createImageViews();
 
+    // 定义接口，固化管线
+    createDescriptorSetLayout();
+
     createPointShadowResources();
     createPointShadowRenderPass();
     createPointShadowFramebuffer(); // 依赖 RenderPass 和 Resources
@@ -67,8 +70,7 @@ void PBRApplication::initVulkan() {
 
     // 渲染管线
     createRenderPass();
-    // 定义接口，固化管线
-    createDescriptorSetLayout();
+
     createGraphicsPipeline();
     // 因为开启了 MSAA，不能直接画到交换链的图上。
     // 创建一张临时的、支持多重采样的图片。显卡先画到这里，再合并到屏幕上。
@@ -475,25 +477,28 @@ void PBRApplication::updateUniformBuffer(uint32_t currentImage) {
         float time = static_cast<float>(glfwGetTime());
         for (int i = 0; i < 4; i++) {
             float angle = time * 1.0f + i * (glm::two_pi<float>() / 4.0f);
-            float radius = 5.0f;
+            float radius = 10.0f;
 
             float x = cos(angle) * radius;
             float z = sin(angle) * radius;
             //float y = 2.0f + sin(time * 2.0f + i) * 0.5f;
-            float y = 1.0f;
+            float y = 5.0f;
 
             pointLightPositions[i] = glm::vec4(x, y, z, 1.0f);
         }
     }
     else {
-        // --- 静态灯光位置 (当 autoRotate 为 false 时) ---
-        float fixed_radius = 5.0f; // 使用旋转轨迹的半径
+        float radius = 10.0f;
+        float y = 5.0f; // 保持高度一致
 
-        // 将第一个光源固定在 (3.0, 2.0, 0.0) 处
-        pointLightPositions[0] = glm::vec4(0.0f, 1.0f, 5.0f, 1.0f);
+        for (int i = 0; i < 4; i++) {
+            float angle = i * (glm::two_pi<float>() / 4.0f);
 
-        // 如果只需要第一个光源，可以跳过初始化其他的
-        // 如果需要其他光源静止在其他位置，继续设置：
+            float x = cos(angle) * radius;
+            float z = sin(angle) * radius;
+
+            pointLightPositions[i] = glm::vec4(x, y, z, 1.0f);
+        }
     }
 
     // 2. 将类成员变量的数据填入 UBO
@@ -815,7 +820,19 @@ void PBRApplication::createGraphicsPipeline() {
 
     VkPipelineColorBlendAttachmentState colorBlendAttachment{};
     colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    colorBlendAttachment.blendEnable = VK_FALSE;
+    colorBlendAttachment.blendEnable = VK_TRUE;
+
+    // 设置混合因子 (这是标准的半透明混合公式: SrcAlpha + OneMinusSrcAlpha)
+    colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+
+    // Alpha 通道的混合通常保持默认
+    colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+
+
 
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -835,7 +852,7 @@ void PBRApplication::createGraphicsPipeline() {
     dynamicState.pDynamicStates = dynamicStates.data();
 
     VkPushConstantRange pushConstantRange{};
-    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT; // 在顶点着色器中使用
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT; // 在顶点着色器中使用
     pushConstantRange.offset = 0;
     pushConstantRange.size = sizeof(glm::mat4) + sizeof(glm::vec4) + sizeof(float) * 3 + sizeof(int) * 4; // 大小为一个 4x4 矩阵
 
@@ -1563,7 +1580,7 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
 
         // 绘制场景
         for (Node* node : nodes) {
-            drawNode(commandBuffer, node, rootTransform, pointShadowPipelineLayout, false);
+            drawNode(commandBuffer, node, rootTransform, pointShadowPipelineLayout, true, 1);
         }
 
         vkCmdEndRenderPass(commandBuffer);
@@ -1622,7 +1639,12 @@ void PBRApplication::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t
 
         for (Node* node : nodes) {
             // 参数: layout=pipelineLayout, bindMaterials=true (绑定纹理)
-            drawNode(commandBuffer, node, rootTransform, pipelineLayout, true);
+            drawNode(commandBuffer, node, rootTransform, pipelineLayout, true, 0, 1);
+        }
+
+        for (Node* node : nodes) {
+            // 最后一个参数 2 表示：只画半透明
+            drawNode(commandBuffer, node, rootTransform, pipelineLayout, true, 0, 2);
         }
 
         // 绘制天空盒
@@ -3201,13 +3223,18 @@ void PBRApplication::createPointShadowPipeline() {
 
     // 2. Pipeline Layout (Push Constant: Model Matrix)
     VkPushConstantRange pushConstantRange{};
-    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushConstantRange.offset = 0;
-    pushConstantRange.size = sizeof(glm::mat4);
+    pushConstantRange.size = sizeof(glm::mat4) + sizeof(glm::vec4) + sizeof(float) * 3 + sizeof(int) * 4;
+
+    std::array<VkDescriptorSetLayout, 2> layouts = {
+        pointShadowDescriptorSetLayout,
+        descriptorSetLayout
+    };
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    pipelineLayoutInfo.setLayoutCount = 1;
-    pipelineLayoutInfo.pSetLayouts = &pointShadowDescriptorSetLayout;
+    pipelineLayoutInfo.setLayoutCount = static_cast<uint32_t>(layouts.size());
+    pipelineLayoutInfo.pSetLayouts = layouts.data();
     pipelineLayoutInfo.pushConstantRangeCount = 1;
     pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
 
@@ -3256,7 +3283,7 @@ void PBRApplication::createPointShadowPipeline() {
     // 阴影渲染常用技巧：剔除正面，只渲染背面，可以有效减少自遮挡（Shadow Acne）
     // 但对于非常薄的物体可能会导致阴影丢失。这里先设为 BACK 也就是常规剔除背面。
     // 如果有 Acne 问题，可以改为 VK_CULL_MODE_FRONT_BIT
-    rasterizer.cullMode = VK_CULL_MODE_NONE;
+    rasterizer.cullMode = VK_CULL_MODE_FRONT_BIT;
     rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rasterizer.depthBiasEnable = VK_FALSE; // 我们用线性距离，通常不太依赖 DepthBias
 
@@ -3619,11 +3646,29 @@ void PBRApplication::loadGLTFFile(std::string filename) {
     std::cout << "GLTF loaded: " << vertices.size() << " vertices, " << indices.size() << " indices." << std::endl;
 }
 
-void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials) {
+void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::mat4 accumulatedTransform, VkPipelineLayout currentPipelineLayout, bool bindMaterials, uint32_t firstSet, int renderMode) {
     glm::mat4 globalTransform = accumulatedTransform * node->matrix;
 
     if (node->mesh) {
         for (const auto& primitive : node->mesh->primitives) {
+
+            if (bindMaterials) { // 只在主渲染 Pass 进行过滤，阴影 Pass 不管
+                bool isTransparent = false;
+                // 检查当前 Primitive 使用的材质是否是 BLEND 模式
+                if (primitive.materialIndex >= 0 && primitive.materialIndex < materials.size()) {
+                    if (materials[primitive.materialIndex].alphaMode == ALPHAMODE_BLEND) {
+                        isTransparent = true;
+                    }
+                }
+
+                // 逻辑：
+                // renderMode == 1 (不透明 Pass): 遇到透明物体 -> 跳过 (continue)
+                if (renderMode == 1 && isTransparent) continue;
+
+                // renderMode == 2 (透明 Pass): 遇到不透明物体 -> 跳过 (continue)
+                if (renderMode == 2 && !isTransparent) continue;
+            }
+
 
             // =========================================================
             // 修复点 1: 根据管线类型推送不同大小的 PushConstants
@@ -3673,23 +3718,21 @@ void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::ma
             // 修复点 2: 严格限制描述符绑定逻辑
             // =========================================================
             if (bindMaterials) {
-                // 只有在主渲染通道才允许绑定材质 Set
-                // 阴影通道使用的是在 recordCommandBuffer 里预先绑定的 ShadowSet (Set 0)
-
-                if (primitive.materialIndex >= 0 &&
-                    primitive.materialIndex < materials.size() &&
-                    !materials[primitive.materialIndex].descriptorSets.empty())
-                {
-                    // 绑定特定材质 Set
+                if (primitive.materialIndex >= 0 && primitive.materialIndex < materials.size()) {
                     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        currentPipelineLayout, 0, 1,
-                        &materials[primitive.materialIndex].descriptorSets[currentFrame], 0, nullptr);
+                        currentPipelineLayout,
+                        firstSet, // 使用传入的 Set 索引 (0 或 1)
+                        1,
+                        &materials[primitive.materialIndex].descriptorSets[currentFrame],
+                        0, nullptr);
                 }
                 else {
-                    // Fallback: 绑定全局 Set
                     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        currentPipelineLayout, 0, 1,
-                        &descriptorSets[currentFrame], 0, nullptr);
+                        currentPipelineLayout,
+                        firstSet, // 使用传入的 Set 索引
+                        1,
+                        &descriptorSets[currentFrame],
+                        0, nullptr);
                 }
             }
             // 如果 bindMaterials == false，什么都不做，直接用外部绑定的 Set (如阴影UBO)
@@ -3700,7 +3743,7 @@ void PBRApplication::drawNode(VkCommandBuffer commandBuffer, Node* node, glm::ma
     }
 
     for (Node* child : node->children) {
-        drawNode(commandBuffer, child, globalTransform, currentPipelineLayout, bindMaterials);
+        drawNode(commandBuffer, child, globalTransform, currentPipelineLayout, bindMaterials, firstSet, renderMode);
     }
 }
 
@@ -3806,6 +3849,18 @@ void PBRApplication::loadGLTFMaterials(const tinygltf::Model& model) {
         pbrMat.occlusionStrength = 1.0f;
 
         // 4. 创建描述符集 (占位，下一步实现)
+        
+
+        if (mat.alphaMode == "BLEND") {
+            pbrMat.alphaMode = ALPHAMODE_BLEND;
+        }
+        else if (mat.alphaMode == "MASK") {
+            pbrMat.alphaMode = ALPHAMODE_MASK;
+        }
+        else {
+            pbrMat.alphaMode = ALPHAMODE_OPAQUE;
+        }
+
         createMaterialDescriptorSets(pbrMat);
 
         materials.push_back(pbrMat);
